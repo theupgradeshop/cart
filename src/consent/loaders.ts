@@ -7,8 +7,12 @@ const PIXEL_ID = /^\d{1,20}$/;
 /** A GA measurement id (G-XXXX, UA-..., AW-...) never contains anything outside these characters. */
 const GA_ID = /^[A-Za-z0-9-]{3,40}$/;
 
-// Pages whose address IS the capability (/s/<id>, /g/<code>, a language prefix allowed) or whose query carries one.
-const CAPABILITY_PATH = /^\/(?:[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})?\/)?[sg]\/[^/]/;
+// Pages whose address IS the capability, a language prefix allowed: /s/<id> and /g/<code> (Forms Pro result and group join),
+// /d/<shortCode> (bearer download link), /book/(g|cancel|reschedule)/<token> (booking guest links) and /result (the emailed link
+// carries its one-time secret in the #claim= fragment, which the address a tool reads can include).
+const CAPABILITY_PATH = /^\/(?:[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})?\/)?(?:(?:[sdg]|book\/(?:g|cancel|reschedule))\/[^/]|result(?:\/|$))/;
+/** A one-time sign-in handoff parameter: portal_handoff (/api/auth/portal-callback), visit_handoff (/api/hub/visit-callback). */
+const HANDOFF_KEY = /^[a-z_]*handoff$/;
 const CAPABILITY_INSIDE = /\/(?:[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})?\/)?[sg]\/[0-9a-f]{32}(?![0-9a-f])/;
 
 function decodeAll(value: string): string[] {
@@ -29,12 +33,16 @@ function decodeAll(value: string): string[] {
 }
 
 export function isCapabilityPath(pathname: string | null | undefined): boolean {
-  return typeof pathname === 'string' && CAPABILITY_PATH.test(pathname);
+  return typeof pathname === 'string' && decodeAll(pathname).some((d) => CAPABILITY_PATH.test(d));
 }
 
 /**
- * True when the query holds a capability: a `booking` parameter (the booking-resume token), a `t` parameter (the guest-link token of
- * /appointment?a=move|cancel&t=<token>), or any decoded value that holds a capability address.
+ * True when the query holds a capability. Named parameters (same names as the site's TOKEN_URL_PATTERNS, minus `orderId`):
+ * `booking` (booking-resume token), `t` (guest-link token of /appointment?a=move|cancel&t=<token>, also the emailed order link),
+ * `token` (/verify magic link, /set-password, /api/download), `p` (/pay/order/<id>?p=<pay token>), `code` (one-time / by-email lookup
+ * code), `email` (by-email order lookup; personal data, never sent to tools) and any `*handoff` (portal_handoff, visit_handoff:
+ * one-time sign-in codes). `orderId` is NOT one: the thank-you URL always carries it and the pixel must load there for Purchase.
+ * Beyond the names, any decoded value that holds a capability address (/s/<32 hex>, /g/<32 hex>) counts.
  */
 export function searchCarriesCapability(search: string | null | undefined): boolean {
   if (typeof search !== 'string' || search === '') return false;
@@ -43,7 +51,16 @@ export function searchCarriesCapability(search: string | null | undefined): bool
     const params = new URLSearchParams(search);
     if (params.has('booking')) return true;
     if (params.has('t')) return true; // /appointment?a=move|cancel&t=<token>: the guest-link token names one booking and moves or cancels it
-    params.forEach((v) => values.push(v));
+    if (params.has('token')) return true; // /verify?token=<single-use magic-link token>, /set-password?token=, /api/download?token=
+    if (params.has('p')) return true; // /pay/order/<id>?p=<pay token>
+    if (params.has('code')) return true; // one-time code (OTP / by-email order lookup)
+    if (params.has('email')) return true; // by-email order lookup; personal data, never sent to tools
+    let handoff = false as boolean;
+    params.forEach((v, key) => {
+      if (HANDOFF_KEY.test(key)) handoff = true; // portal_handoff / visit_handoff: one-time sign-in handoff codes
+      values.push(v);
+    });
+    if (handoff) return true;
   } catch {
     // the raw string is still checked
   }
@@ -75,13 +92,54 @@ function markLoaded(): void {
   (window as unknown as { __tusConsentLoaded?: boolean }).__tusConsentLoaded = true;
 }
 
-type Win = Window & { __tusConsentPixel?: boolean; fbq?: unknown; dataLayer?: unknown[]; gtag?: (...a: unknown[]) => void; __tusConsentGa?: string };
+type Win = Window & { __tusConsentPixel?: boolean; fbq?: unknown; dataLayer?: unknown[]; gtag?: (...a: unknown[]) => void; __tusConsentGa?: string; __tusConsentReferrerShielded?: boolean };
+
+/**
+ * `document.referrer` for a tool: when the visitor arrived from a same-origin capability address (e.g. /verify?token=... then a
+ * link or redirect to a normal page), the real referrer would carry the secret, so it becomes `origin + '/'`. Else as is.
+ */
+export function safeReferrer(): string {
+  let ref = '';
+  try {
+    ref = document.referrer || '';
+    if (ref === '') return '';
+    const u = new URL(ref);
+    if (u.origin === window.location.origin && isCapabilityUrl(ref)) return window.location.origin + '/';
+  } catch {
+    // an unparsable referrer is passed on unchanged
+  }
+  return ref;
+}
+
+/**
+ * Idempotent. Shadows `document.referrer` with the sanitised value before a tool loads, so fbevents.js (`rl`) never reads a capability
+ * address. Returns true when it redefined the referrer (now or on an earlier call in this page-life), false when the referrer was left alone.
+ */
+export function shieldCapabilityReferrer(): boolean {
+  const w = window as Win;
+  try {
+    const safe = safeReferrer();
+    if (safe !== (document.referrer || '')) {
+      Object.defineProperty(document, 'referrer', { configurable: true, get: () => safe });
+      w.__tusConsentReferrerShielded = true;
+    }
+  } catch {
+    // never break loading
+  }
+  return w.__tusConsentReferrerShielded === true;
+}
+
+/** The sanitised referrer to hand to gtag as `page_referrer`, only when the shield changed it; else '' (gtag keeps its own referrer handling). */
+function shieldedReferrer(): string {
+  return (window as Win).__tusConsentReferrerShielded === true ? document.referrer || '' : '';
+}
 
 /** Meta Pixel: `autoConfig` off BEFORE init (no click hrefs / page metadata sent), then PageView. Returns true if started. */
 export function loadMetaPixel(pixelId: string | null | undefined): boolean {
   if (!pixelId || !PIXEL_ID.test(pixelId) || onCapabilityPage()) return false;
   const w = window as Win;
   if (w.fbq) return false;
+  shieldCapabilityReferrer();
   const f = w as unknown as Record<string, any>;
   const n: any = function (...args: unknown[]) {
     if (n.callMethod) n.callMethod.apply(n, args);
@@ -122,6 +180,7 @@ export function loadGoogleAnalytics(gaId: string | null | undefined): boolean {
   const w = window as Win;
   if (w.__tusConsentGa === gaId) return false;
   w.__tusConsentGa = gaId;
+  shieldCapabilityReferrer();
   w.dataLayer = w.dataLayer || [];
   w.gtag =
     w.gtag ||
@@ -135,7 +194,8 @@ export function loadGoogleAnalytics(gaId: string | null | undefined): boolean {
   (document.head || document.documentElement).appendChild(s);
   w.gtag('js', new Date());
   // page views are sent by us, only off capability pages (gtag's own history page views would send the address)
-  w.gtag('config', gaId, { send_page_view: false });
+  const referrer = shieldedReferrer();
+  w.gtag('config', gaId, referrer ? { send_page_view: false, page_referrer: referrer } : { send_page_view: false });
   markLoaded();
   sendGaPageView();
   return true;
@@ -145,10 +205,12 @@ export function loadGoogleAnalytics(gaId: string | null | undefined): boolean {
 export function sendGaPageView(): boolean {
   const w = window as Win;
   if (!w.__tusConsentGa || typeof w.gtag !== 'function' || onCapabilityPage()) return false;
+  const referrer = shieldedReferrer();
   w.gtag('event', 'page_view', {
     page_location: window.location.href.split('#')[0], // never the hash
     page_path: window.location.pathname + window.location.search,
     page_title: document.title,
+    ...(referrer ? { page_referrer: referrer } : {}),
     send_to: w.__tusConsentGa,
   });
   return true;
@@ -196,6 +258,7 @@ export function injectConsentScripts(
   if (!Array.isArray(items) || typeof document === 'undefined') return done;
   // Site scripts are third-party code that can read location.href: on a capability address nothing runs, not even `necessary`.
   if (onCapabilityPage()) return done;
+  shieldCapabilityReferrer();
   items.forEach((item) => {
     if (!item || typeof item.content !== 'string' || !item.content.trim()) return;
     const cat = scriptCategory(item);

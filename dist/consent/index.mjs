@@ -229,7 +229,8 @@ async function fetchCountry(dashboardUrl, storageKey) {
 // src/consent/loaders.ts
 var PIXEL_ID = /^\d{1,20}$/;
 var GA_ID = /^[A-Za-z0-9-]{3,40}$/;
-var CAPABILITY_PATH = /^\/(?:[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})?\/)?[sg]\/[^/]/;
+var CAPABILITY_PATH = /^\/(?:[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})?\/)?(?:(?:[sdg]|book\/(?:g|cancel|reschedule))\/[^/]|result(?:\/|$))/;
+var HANDOFF_KEY = /^[a-z_]*handoff$/;
 var CAPABILITY_INSIDE = /\/(?:[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})?\/)?[sg]\/[0-9a-f]{32}(?![0-9a-f])/;
 function decodeAll(value) {
   const out = [value];
@@ -248,7 +249,7 @@ function decodeAll(value) {
   return out;
 }
 function isCapabilityPath(pathname) {
-  return typeof pathname === "string" && CAPABILITY_PATH.test(pathname);
+  return typeof pathname === "string" && decodeAll(pathname).some((d) => CAPABILITY_PATH.test(d));
 }
 function searchCarriesCapability(search) {
   if (typeof search !== "string" || search === "") return false;
@@ -257,7 +258,16 @@ function searchCarriesCapability(search) {
     const params = new URLSearchParams(search);
     if (params.has("booking")) return true;
     if (params.has("t")) return true;
-    params.forEach((v) => values.push(v));
+    if (params.has("token")) return true;
+    if (params.has("p")) return true;
+    if (params.has("code")) return true;
+    if (params.has("email")) return true;
+    let handoff = false;
+    params.forEach((v, key) => {
+      if (HANDOFF_KEY.test(key)) handoff = true;
+      values.push(v);
+    });
+    if (handoff) return true;
   } catch {
   }
   return values.some((v) => decodeAll(v).some((d) => CAPABILITY_INSIDE.test(d)));
@@ -281,10 +291,37 @@ function consentToolsLoaded() {
 function markLoaded() {
   window.__tusConsentLoaded = true;
 }
+function safeReferrer() {
+  let ref = "";
+  try {
+    ref = document.referrer || "";
+    if (ref === "") return "";
+    const u = new URL(ref);
+    if (u.origin === window.location.origin && isCapabilityUrl(ref)) return window.location.origin + "/";
+  } catch {
+  }
+  return ref;
+}
+function shieldCapabilityReferrer() {
+  const w = window;
+  try {
+    const safe = safeReferrer();
+    if (safe !== (document.referrer || "")) {
+      Object.defineProperty(document, "referrer", { configurable: true, get: () => safe });
+      w.__tusConsentReferrerShielded = true;
+    }
+  } catch {
+  }
+  return w.__tusConsentReferrerShielded === true;
+}
+function shieldedReferrer() {
+  return window.__tusConsentReferrerShielded === true ? document.referrer || "" : "";
+}
 function loadMetaPixel(pixelId) {
   if (!pixelId || !PIXEL_ID.test(pixelId) || onCapabilityPage()) return false;
   const w = window;
   if (w.fbq) return false;
+  shieldCapabilityReferrer();
   const f = w;
   const n = function(...args) {
     if (n.callMethod) n.callMethod.apply(n, args);
@@ -319,6 +356,7 @@ function loadGoogleAnalytics(gaId) {
   const w = window;
   if (w.__tusConsentGa === gaId) return false;
   w.__tusConsentGa = gaId;
+  shieldCapabilityReferrer();
   w.dataLayer = w.dataLayer || [];
   w.gtag = w.gtag || function gtag(...args) {
     w.dataLayer.push(arguments.length ? arguments : args);
@@ -328,7 +366,8 @@ function loadGoogleAnalytics(gaId) {
   s.src = `https://www.googletagmanager.com/gtag/js?id=${encodeURIComponent(gaId)}`;
   (document.head || document.documentElement).appendChild(s);
   w.gtag("js", /* @__PURE__ */ new Date());
-  w.gtag("config", gaId, { send_page_view: false });
+  const referrer = shieldedReferrer();
+  w.gtag("config", gaId, referrer ? { send_page_view: false, page_referrer: referrer } : { send_page_view: false });
   markLoaded();
   sendGaPageView();
   return true;
@@ -336,11 +375,13 @@ function loadGoogleAnalytics(gaId) {
 function sendGaPageView() {
   const w = window;
   if (!w.__tusConsentGa || typeof w.gtag !== "function" || onCapabilityPage()) return false;
+  const referrer = shieldedReferrer();
   w.gtag("event", "page_view", {
     page_location: window.location.href.split("#")[0],
     // never the hash
     page_path: window.location.pathname + window.location.search,
     page_title: document.title,
+    ...referrer ? { page_referrer: referrer } : {},
     send_to: w.__tusConsentGa
   });
   return true;
@@ -365,6 +406,7 @@ function injectConsentScripts(items, allowed) {
   const done = [];
   if (!Array.isArray(items) || typeof document === "undefined") return done;
   if (onCapabilityPage()) return done;
+  shieldCapabilityReferrer();
   items.forEach((item) => {
     if (!item || typeof item.content !== "string" || !item.content.trim()) return;
     const cat = scriptCategory(item);

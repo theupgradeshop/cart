@@ -18,7 +18,7 @@ import {
   type ConsentCategory,
 } from '../src/consent';
 import { trackLead } from '../src/tracking';
-import { searchCarriesCapability } from '../src/consent/loaders';
+import { isCapabilityPath, isCapabilityUrl, onCapabilityPage, safeReferrer, searchCarriesCapability } from '../src/consent/loaders';
 
 const KEY = 'test-cookie-consent';
 const BOTH: ConsentCategory[] = ['analytics', 'marketing'];
@@ -98,7 +98,7 @@ beforeEach(() => {
   window.sessionStorage.clear();
   document.head.innerHTML = '';
   document.body.innerHTML = '';
-  for (const k of ['fbq', '_fbq', 'gtag', 'dataLayer', '__tusConsentGa', '__tusConsentScripts', '__tusConsentLoaded']) delete (window as any)[k];
+  for (const k of ['fbq', '_fbq', 'gtag', 'dataLayer', '__tusConsentGa', '__tusConsentScripts', '__tusConsentLoaded', '__tusConsentReferrerShielded']) delete (window as any)[k];
   vi.spyOn(pageActions, 'reload').mockImplementation(() => {});
   vi.spyOn(pageActions, 'assign').mockImplementation(() => {});
 });
@@ -110,6 +110,7 @@ afterEach(() => {
   vi.restoreAllMocks();
   for (const n of ['_ga', '_gid', '_ga_ABC', '_fbp', '_fbc']) document.cookie = `${n}=; path=/; max-age=0`;
   delete (navigator as any).globalPrivacyControl;
+  delete (document as any).referrer;
 });
 
 function setGpc(value: unknown = true) {
@@ -712,6 +713,88 @@ describe('site scripts on capability pages', () => {
     expect(searchCarriesCapability('?utm_source=x')).toBe(false);
   });
 
+  it('credential parameters count as a capability: token, p, code, email, *handoff', () => {
+    for (const q of [
+      '?token=abc', '?a=1&token=abc', '?token=', '?callbackUrl=%2Fcourses&token=abc', '?token=x',
+      '?p=abc', '?code=123456', '?portal_handoff=h', '?visit_handoff=h', '?handoff=h',
+      '?utm_source=x&token=abc', '?email=a%40b.c', '?orderId=1&email=a@b.c', '?orderId=1&t=abc'
+    ]) {
+      expect(searchCarriesCapability(q), q).toBe(true);
+    }
+    // an encoded name is the same parameter once parsed; an encoded address inside another value is still caught
+    expect(searchCarriesCapability('?%74oken=abc')).toBe(true);
+    expect(searchCarriesCapability('?next=' + encodeURIComponent('/verify?token=abc'))).toBe(false);
+    expect(searchCarriesCapability('?next=' + encodeURIComponent('/s/' + 'a'.repeat(32)))).toBe(true);
+  });
+
+  it('ordinary pages and unrelated parameters stay non-capability', () => {
+    for (const q of ['', '?', '?utm_source=x&utm_medium=y', '?callbackUrl=%2Fcourses', '?error=link-invalid', '?page=2', '?tokens=1', '?mytoken=1', '?handoffs=1', '?emails=a', '?my_email=a', '?ck_country=IL', '?orderId=ord_1']) {
+      expect(searchCarriesCapability(q), q).toBe(false);
+    }
+    expect(isCapabilityPath('/verify')).toBe(false);
+    expect(isCapabilityPath('/he/verify')).toBe(false);
+    expect(isCapabilityPath('/about')).toBe(false);
+    expect(isCapabilityPath('/book/my-service')).toBe(false);
+    expect(isCapabilityPath('/d')).toBe(false);
+    expect(isCapabilityPath('/s')).toBe(false);
+    expect(isCapabilityPath('/results')).toBe(false);
+    expect(isCapabilityPath('/thank-you')).toBe(false);
+    expect(isCapabilityPath('/checkout/thank-you')).toBe(false);
+  });
+
+  it('secret-bearing paths: /s /g /d /book/(g|cancel|reschedule), language prefix allowed', () => {
+    for (const p of ['/s/abc', '/g/code', '/he/s/abc', '/pt-BR/g/code', '/d/short', '/book/g/tok', '/book/cancel/ref', '/book/reschedule/ref', '/he/book/cancel/ref', '/result', '/he/result', '/result/x', '/%73/abc', '/%64/short']) {
+      expect(isCapabilityPath(p), p).toBe(true);
+    }
+  });
+
+  it('isCapabilityUrl covers token addresses given to pushState / replaceState', () => {
+    expect(isCapabilityUrl('/verify?token=abc')).toBe(true);
+    expect(isCapabilityUrl('/he/verify?token=abc')).toBe(true);
+    expect(isCapabilityUrl('/verify?token=abc&callbackUrl=%2Fcourses')).toBe(true);
+    expect(isCapabilityUrl(new URL('/verify?token=abc', window.location.href))).toBe(true);
+    expect(isCapabilityUrl('/thank-you?orderId=1')).toBe(false);
+    expect(isCapabilityUrl('/%73/abc')).toBe(true);
+    expect(isCapabilityUrl('/he/result')).toBe(true);
+    expect(isCapabilityUrl('/book/cancel/ref')).toBe(true);
+    expect(isCapabilityUrl('/verify')).toBe(false);
+    expect(isCapabilityUrl('/about?utm_source=x')).toBe(false);
+    expect(isCapabilityUrl('https://other.example/verify?token=abc')).toBe(false);
+  });
+
+  it('nothing loads on /verify?token=abc, /he/verify?token=abc or after a client-side replaceState onto them', () => {
+    for (const url of ['/verify?token=abc', '/he/verify?token=abc', '/verify?callbackUrl=%2Fx&token=abc%2B']) {
+      window.history.replaceState({}, '', url);
+      expect(onCapabilityPage(), url).toBe(true);
+      expect(loadMetaPixel('123456789')).toBe(false);
+      expect(loadGoogleAnalytics('G-ABC123')).toBe(false);
+      expect(injectConsentScripts([necessary, marketing], all)).toEqual([]);
+    }
+    window.history.replaceState({}, '', '/verify');
+    expect(onCapabilityPage()).toBe(false);
+  });
+
+  it('the thank-you pages are not capability pages: the pixel loads there (Purchase needs it)', () => {
+    for (const url of ['/thank-you?orderId=x', '/checkout/thank-you?orderId=x', '/he/thank-you?orderId=x']) {
+      window.history.replaceState({}, '', url);
+      expect(onCapabilityPage(), url).toBe(false);
+      expect(loadMetaPixel('123456789'), url).toBe(true);
+      delete (window as any).fbq;
+      delete (window as any)._fbq;
+    }
+  });
+
+  it.each(['/p?token=abc', '/p?code=123', '/p?p=abc', '/p?email=a%40b.c', '/p?portal_handoff=h', '/d/x', '/result'])(
+    'first load on %s: pixel and GA both refuse',
+    (url) => {
+      window.history.replaceState({}, '', url);
+      expect(loadMetaPixel('123456789')).toBe(false);
+      expect(loadGoogleAnalytics('G-ABC123')).toBe(false);
+      expect((window as any).fbq).toBeUndefined();
+      expect((window as any).gtag).toBeUndefined();
+    }
+  );
+
   it('no pixel and no GA on /appointment?a=cancel&t=abc', async () => {
     window.history.replaceState({}, '', '/appointment?a=cancel&t=abc');
     expect(loadMetaPixel('123456789')).toBe(false);
@@ -782,6 +865,20 @@ describe('route changes after load', () => {
     expect(pageActions.reload).not.toHaveBeenCalled();
   });
 
+  it('pushState to /verify?token=abc after GA loaded is a hard navigation, and /verify alone is not', async () => {
+    window.history.replaceState({}, '', '/about');
+    geo('IL');
+    await mount();
+    act(() => window.history.pushState({}, '', '/verify?token=abc'));
+    expect(pageActions.assign).toHaveBeenCalledTimes(1);
+    expect(pageActions.assign).toHaveBeenCalledWith(window.location.origin + '/verify?token=abc');
+    expect(window.location.pathname).toBe('/about');
+    expect(JSON.stringify((window as any).dataLayer)).not.toContain('token=abc');
+    act(() => window.history.pushState({}, '', '/verify'));
+    expect(pageActions.assign).toHaveBeenCalledTimes(1);
+    expect(window.location.pathname).toBe('/verify');
+  });
+
   it('replaceState to a capability page after a tool loaded is also a hard navigation', async () => {
     window.history.replaceState({}, '', '/about');
     const original = vi.spyOn(window.history, 'replaceState');
@@ -833,6 +930,18 @@ describe('route changes after load', () => {
     geo('IL');
     await mount();
     NATIVE_REPLACE.call(window.history, {}, '', '/s/abc');
+    act(() => {
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    });
+    expect(pageActions.reload).toHaveBeenCalledTimes(1);
+    expect(pageActions.assign).not.toHaveBeenCalled();
+  });
+
+  it('popstate into /verify?token=abc reloads too', async () => {
+    window.history.replaceState({}, '', '/about');
+    geo('IL');
+    await mount();
+    NATIVE_REPLACE.call(window.history, {}, '', '/verify?token=abc');
     act(() => {
       window.dispatchEvent(new PopStateEvent('popstate'));
     });
@@ -1067,5 +1176,102 @@ describe('US label flag', () => {
     geo('fail');
     await mount();
     expect(api.isUS).toBe(false);
+  });
+});
+
+describe('referrer from a capability address', () => {
+  const setReferrer = (v: string) => Object.defineProperty(document, 'referrer', { configurable: true, get: () => v });
+  const dl = () => ((window as any).dataLayer as any[]).map((a) => Array.from(a));
+
+  it('safeReferrer: same-origin capability becomes origin + /, anything else is unchanged', () => {
+    const o = window.location.origin;
+    setReferrer(o + '/verify?token=abc');
+    expect(safeReferrer()).toBe(o + '/');
+    setReferrer(o + '/s/abc');
+    expect(safeReferrer()).toBe(o + '/');
+    setReferrer(o + '/about?utm_source=x');
+    expect(safeReferrer()).toBe(o + '/about?utm_source=x');
+    setReferrer('https://other.example/verify?token=abc');
+    expect(safeReferrer()).toBe('https://other.example/verify?token=abc');
+    setReferrer('');
+    expect(safeReferrer()).toBe('');
+  });
+
+  it('GA: a capability referrer is shadowed and config + page_view carry origin + /', () => {
+    const o = window.location.origin;
+    setReferrer(o + '/verify?token=abc');
+    window.history.replaceState({}, '', '/about');
+    expect(loadGoogleAnalytics('G-ABC123')).toBe(true);
+    expect(document.referrer).toBe(o + '/');
+    expect(dl().find((a) => a[0] === 'config')[2]).toEqual({ send_page_view: false, page_referrer: o + '/' });
+    expect(dl().find((a) => a[0] === 'event' && a[1] === 'page_view')[2].page_referrer).toBe(o + '/');
+    expect(JSON.stringify(dl())).not.toContain('token=abc');
+  });
+
+  it('GA: a normal referrer is not shadowed and no page_referrer key is sent', () => {
+    setReferrer('https://www.google.com/search?q=x');
+    window.history.replaceState({}, '', '/about');
+    expect(loadGoogleAnalytics('G-ABC123')).toBe(true);
+    expect(document.referrer).toBe('https://www.google.com/search?q=x');
+    expect(dl().find((a) => a[0] === 'config')[2]).toEqual({ send_page_view: false });
+    expect('page_referrer' in dl().find((a) => a[0] === 'event' && a[1] === 'page_view')[2]).toBe(false);
+  });
+
+  it('pixel: a capability referrer is shadowed before fbevents loads; a normal one is left alone', () => {
+    const o = window.location.origin;
+    setReferrer(o + '/he/verify?token=abc');
+    window.history.replaceState({}, '', '/about');
+    expect(loadMetaPixel('123456789')).toBe(true);
+    expect(document.referrer).toBe(o + '/');
+    delete (window as any).fbq;
+    delete (window as any)._fbq;
+    setReferrer('https://www.google.com/');
+    expect(loadMetaPixel('123456789')).toBe(true);
+    expect(document.referrer).toBe('https://www.google.com/');
+  });
+
+  it('no referrer: GA config keeps its old shape', () => {
+    window.history.replaceState({}, '', '/about');
+    loadGoogleAnalytics('G-ABC123');
+    expect(dl().find((a) => a[0] === 'config')[2]).toEqual({ send_page_view: false });
+  });
+
+  it('injectConsentScripts shields a capability referrer before any site script runs', () => {
+    const o = window.location.origin;
+    setReferrer(o + '/verify?token=abc');
+    window.history.replaceState({}, '', '/about');
+    const script = { id: 'ref-n', placement: 'head', content: '<meta name="ref-necessary">', category: 'necessary' as const };
+    injectConsentScripts([script], { analytics: true, marketing: true });
+    expect(document.querySelector('meta[name="ref-necessary"]')).not.toBeNull();
+    expect(document.referrer).toBe(o + '/');
+  });
+
+  it('injectConsentScripts leaves a normal referrer alone', () => {
+    setReferrer('https://www.google.com/');
+    window.history.replaceState({}, '', '/about');
+    injectConsentScripts([{ id: 'ref-n2', placement: 'head', content: '<meta name="ref-necessary2">', category: 'necessary' as const }], { analytics: true, marketing: true });
+    expect(document.referrer).toBe('https://www.google.com/');
+  });
+
+  it('a /pay/order/x?p=tok referrer (thank-you flow) is shielded for GA and the pixel', () => {
+    const o = window.location.origin;
+    for (const ref of [o + '/pay/order/x?p=tok', o + '/he/pay/order/x?p=tok']) {
+      setReferrer(ref);
+      delete (window as any).__tusConsentReferrerShielded;
+      window.history.replaceState({}, '', '/thank-you?orderId=x');
+      expect(loadGoogleAnalytics('G-ABC123')).toBe(true);
+      expect(document.referrer).toBe(o + '/');
+      expect(dl().find((a) => a[0] === 'config')[2]).toEqual({ send_page_view: false, page_referrer: o + '/' });
+      expect(JSON.stringify(dl())).not.toContain('p=tok');
+      delete (window as any).__tusConsentGa;
+      delete (window as any).dataLayer;
+      delete (window as any).gtag;
+      setReferrer(ref);
+      delete (window as any).__tusConsentReferrerShielded;
+      expect(loadMetaPixel('123456789')).toBe(true);
+      expect(document.referrer).toBe(o + '/');
+      delete (window as any).fbq;
+      delete (window as any)._fbq;
+    }
   });
 });
