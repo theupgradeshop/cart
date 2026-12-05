@@ -284,7 +284,19 @@ string values, each cut to 200 characters; a touch that is not a plain object be
 objects are dropped. A cyclic object, a BigInt or a throwing getter cannot break the checkout: the key is left out. The
 dashboard sanitizes again on receipt, so every existing body keeps its bytes. The funnel door is unchanged (it keeps `utms`). Types
 `Touch` and `Attribution` are exported from `/checkout` and `/checkout/server`. The dashboard must accept the field before a
-site sends it. No version bump yet.
+site sends it.
+
+## v1.14.0: affiliate link codes on the cart and funnel doors
+
+`StartCartCheckoutInput.affiliate?: AffiliateLinks` (`{ first?: { code, at }, last?: { code, at } }`, the codes a visitor
+arrived through with `?ref=<code>`) is sent as `affiliate` in the cart-door body. The body carries a fresh copy built by the
+dashboard's own rules (`sanitizeAffiliateLinks`): only `first` and `last` are read, own keys only, a link is a plain object of
+at most 8 keys; `code` is text of at most 80 characters that, trimmed, matches `^[A-Za-z0-9_-]{2,40}$`, sent in capitals;
+`at` is strict ISO 8601 date-time text WITH a zone and real calendar parts, not more than 5 minutes ahead of the browser clock,
+sent as `toISOString()`. A link that fails is dropped alone; with no usable link, or on a cyclic object, a BigInt or a throwing
+getter, the key is left out and every existing body keeps its bytes. `StartFunnelCheckoutInput.affiliate?` (the funnels door, `POST /api/public/funnels/checkout`) takes the same field through the same sanitiser. Types `AffiliateLink` and
+`AffiliateLinks` are exported from `/checkout` and `/checkout/server`. The dashboard already accepts the field at
+`POST /api/public/checkout` (an unknown code answers like none).
 
 ## Course bundle pricing engine (U3, courses-bundles storefront spec)
 

@@ -1,4 +1,4 @@
-import type { Attribution, StartCartCheckoutInput, Touch, StartFunnelCheckoutInput } from './types';
+import type { AffiliateLink, AffiliateLinks, Attribution, StartCartCheckoutInput, Touch, StartFunnelCheckoutInput } from './types';
 
 /** Drops undefined values so optional fields are absent from the body, not `null`. */
 function compact<T extends Record<string, unknown>>(obj: T): T {
@@ -50,6 +50,76 @@ function safeAttribution(a: unknown): Attribution | undefined {
   }
 }
 
+const AFFILIATE_CODE = /^[A-Za-z0-9_-]{2,40}$/;
+const AFFILIATE_TEXT_MAX = 80;
+const AFFILIATE_MAX_KEYS = 8;
+const AFFILIATE_FUTURE_SKEW_MS = 5 * 60 * 1000;
+const ISO_TIME = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.\d{1,9})?)?(Z|[+-](\d{2}):(\d{2}))$/;
+
+/** Own, readable property of a plain object with at most 8 keys; a throwing getter or a foreign prototype reads as absent. */
+function affiliateRec(v: unknown): Record<string, unknown> | null {
+  if (!isPlain(v)) return null;
+  try {
+    return Object.keys(v).length > AFFILIATE_MAX_KEYS ? null : v;
+  } catch {
+    return null;
+  }
+}
+
+function affiliateOwn(o: Record<string, unknown>, key: string): unknown {
+  try {
+    return Object.prototype.hasOwnProperty.call(o, key) ? o[key] : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Strict ISO 8601 date-time text WITH a zone and real calendar parts, as the dashboard reads it; else null. */
+function isoTime(text: string): Date | null {
+  const m = ISO_TIME.exec(text);
+  if (!m) return null;
+  const [year, month, day, hour, minute] = [m[1], m[2], m[3], m[4], m[5]].map(Number);
+  const second = m[6] === undefined ? 0 : Number(m[6]);
+  const offsetHour = m[8] === undefined ? 0 : Number(m[8]);
+  const offsetMinute = m[9] === undefined ? 0 : Number(m[9]);
+  const daysInMonth = new Date(Date.UTC(year, month, 0)).getUTCDate();
+  if (month < 1 || month > 12 || day < 1 || day > daysInMonth || hour > 23 || minute > 59 || second > 59 || offsetHour > 23 || offsetMinute > 59) return null;
+  const d = new Date(text);
+  return Number.isNaN(d.getTime()) ? null : d;
+}
+
+function affiliateLink(v: unknown, now: number): AffiliateLink | null {
+  const o = affiliateRec(v);
+  if (!o) return null;
+  const rawCode = affiliateOwn(o, 'code');
+  const rawAt = affiliateOwn(o, 'at');
+  if (typeof rawCode !== 'string' || rawCode.length > AFFILIATE_TEXT_MAX) return null;
+  if (typeof rawAt !== 'string' || rawAt.length > AFFILIATE_TEXT_MAX) return null;
+  const code = rawCode.trim();
+  if (!AFFILIATE_CODE.test(code)) return null;
+  const at = isoTime(rawAt.trim());
+  if (!at || at.getTime() > now + AFFILIATE_FUTURE_SKEW_MS) return null;
+  return { code: code.toUpperCase(), at: at.toISOString() };
+}
+
+/**
+ * `affiliate` for the body: a fresh `{first?, last?}` built by the same rules as the dashboard's `sanitizeAffiliateLinks`
+ * (own keys only, code shape and capitals, strict ISO `at`, one bad side dropped alone). Nothing usable, or any error while
+ * reading it: undefined (the key is left out, body bytes unchanged). The dashboard sanitizes again on receipt.
+ */
+function safeAffiliate(a: unknown, now: number = Date.now()): AffiliateLinks | undefined {
+  try {
+    const o = affiliateRec(a);
+    if (!o) return undefined;
+    const first = affiliateLink(affiliateOwn(o, 'first'), now);
+    const last = affiliateLink(affiliateOwn(o, 'last'), now);
+    if (!first && !last) return undefined;
+    return { ...(first ? { first } : {}), ...(last ? { last } : {}) };
+  } catch {
+    return undefined;
+  }
+}
+
 /** POST body for the cart door (`/api/public/checkout`, contract 2). */
 export function buildCartDoorBody(input: StartCartCheckoutInput) {
   const n = input.selectedInstallments;
@@ -68,6 +138,7 @@ export function buildCartDoorBody(input: StartCartCheckoutInput) {
     successUrl: input.successUrl,
     cancelUrl: input.cancelUrl,
     attribution: safeAttribution(input.attribution),
+    affiliate: safeAffiliate(input.affiliate),
   });
 }
 
@@ -87,5 +158,6 @@ export function buildFunnelDoorBody(input: StartFunnelCheckoutInput) {
     visitor_id: input.visitorId,
     successUrl: input.successUrl,
     cancelUrl: input.cancelUrl,
+    affiliate: safeAffiliate(input.affiliate),
   });
 }

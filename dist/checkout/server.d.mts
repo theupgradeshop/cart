@@ -71,6 +71,16 @@ interface Attribution {
     first: Touch | null;
     last: Touch | null;
 }
+/** One affiliate link the visitor came through: the code from `?ref=<code>` and the ISO time of the arrival. */
+interface AffiliateLink {
+    code: string;
+    at: string;
+}
+/** First and last affiliate link of the buyer, as the site captured them. A side with no link is left out. */
+interface AffiliateLinks {
+    first?: AffiliateLink;
+    last?: AffiliateLink;
+}
 interface CartDoorItem {
     productSlug: string;
     quantity: number;
@@ -130,6 +140,12 @@ interface StartCartCheckoutInput extends StartCheckoutShared {
     selectedInstallments?: number;
     /** First/last marketing touch. Cart door only; sent as `attribution` when a plain object, absent otherwise (body bytes unchanged). */
     attribution?: Attribution;
+    /**
+     * First/last affiliate link (v1.14.0). Cart and funnel doors (the same sanitiser); sent as `affiliate` when at least one link survives the same
+     * sanitiser the dashboard runs (`code` `^[A-Za-z0-9_-]{2,40}$` in capitals, `at` strict ISO with a zone, not over 5 minutes
+     * ahead), absent otherwise (body bytes unchanged).
+     */
+    affiliate?: AffiliateLinks;
 }
 interface StartFunnelCheckoutInput extends StartCheckoutShared {
     door: 'funnel';
@@ -138,6 +154,8 @@ interface StartFunnelCheckoutInput extends StartCheckoutShared {
     name?: string;
     phone?: string;
     utms?: Record<string, string>;
+    /** First/last affiliate link (v1.14.0), same field and sanitiser as the cart door; absent when nothing usable (body bytes unchanged). */
+    affiliate?: AffiliateLinks;
     sessionId?: string;
     visitorId?: string;
 }
@@ -270,6 +288,7 @@ declare function buildCartDoorBody(input: StartCartCheckoutInput): {
     successUrl: string;
     cancelUrl: string;
     attribution: Attribution | undefined;
+    affiliate: AffiliateLinks | undefined;
 };
 /** POST body for the funnels door (`/api/public/funnels/checkout`, contract 2). */
 declare function buildFunnelDoorBody(input: StartFunnelCheckoutInput): {
@@ -286,6 +305,7 @@ declare function buildFunnelDoorBody(input: StartFunnelCheckoutInput): {
     visitor_id: string | undefined;
     successUrl: string;
     cancelUrl: string;
+    affiliate: AffiliateLinks | undefined;
 };
 
 /** Every key a site must have a sentence for. */
@@ -331,4 +351,4 @@ declare class CheckoutError extends Error {
 /** Maps an error body `{ code }` and the HTTP status to a stable key. Unknown codes are `generic`. */
 declare function checkoutErrorKey(status: number, code: unknown): CheckoutErrorKey;
 
-export { type Attribution, CHECKOUT_ERROR_KEYS, type CartDoorItem, type CheckoutCapabilities, type CheckoutCustomer, CheckoutError, type CheckoutErrorKey, type CheckoutNext, type CheckoutTotals, type CheckoutV2Response, type InstallmentRule, type OrderFull, type OrderItemThin, type OrderThin, type StartCartCheckoutInput, type StartCheckoutInput, type StartCheckoutResult, type StartFunnelCheckoutInput, type StoreBundleCheckoutEntry, type ThankYouResult, type ThankYouState, type Touch, buildCartDoorBody, buildFunnelDoorBody, checkoutErrorKey, getCheckoutCapabilities, isCheckoutError, maxInstallmentsFor };
+export { type AffiliateLink, type AffiliateLinks, type Attribution, CHECKOUT_ERROR_KEYS, type CartDoorItem, type CheckoutCapabilities, type CheckoutCustomer, CheckoutError, type CheckoutErrorKey, type CheckoutNext, type CheckoutTotals, type CheckoutV2Response, type InstallmentRule, type OrderFull, type OrderItemThin, type OrderThin, type StartCartCheckoutInput, type StartCheckoutInput, type StartCheckoutResult, type StartFunnelCheckoutInput, type StoreBundleCheckoutEntry, type ThankYouResult, type ThankYouState, type Touch, buildCartDoorBody, buildFunnelDoorBody, checkoutErrorKey, getCheckoutCapabilities, isCheckoutError, maxInstallmentsFor };

@@ -99,6 +99,18 @@ export interface Attribution {
   last: Touch | null;
 }
 
+/** One affiliate link the visitor came through: the code from `?ref=<code>` and the ISO time of the arrival. */
+export interface AffiliateLink {
+  code: string;
+  at: string;
+}
+
+/** First and last affiliate link of the buyer, as the site captured them. A side with no link is left out. */
+export interface AffiliateLinks {
+  first?: AffiliateLink;
+  last?: AffiliateLink;
+}
+
 export interface CartDoorItem {
   productSlug: string;
   quantity: number;
@@ -158,6 +170,12 @@ export interface StartCartCheckoutInput extends StartCheckoutShared {
   selectedInstallments?: number;
   /** First/last marketing touch. Cart door only; sent as `attribution` when a plain object, absent otherwise (body bytes unchanged). */
   attribution?: Attribution;
+  /**
+   * First/last affiliate link (v1.14.0). Cart and funnel doors (the same sanitiser); sent as `affiliate` when at least one link survives the same
+   * sanitiser the dashboard runs (`code` `^[A-Za-z0-9_-]{2,40}$` in capitals, `at` strict ISO with a zone, not over 5 minutes
+   * ahead), absent otherwise (body bytes unchanged).
+   */
+  affiliate?: AffiliateLinks;
 }
 
 export interface StartFunnelCheckoutInput extends StartCheckoutShared {
@@ -167,6 +185,8 @@ export interface StartFunnelCheckoutInput extends StartCheckoutShared {
   name?: string;
   phone?: string;
   utms?: Record<string, string>;
+  /** First/last affiliate link (v1.14.0), same field and sanitiser as the cart door; absent when nothing usable (body bytes unchanged). */
+  affiliate?: AffiliateLinks;
   sessionId?: string;
   visitorId?: string;
 }

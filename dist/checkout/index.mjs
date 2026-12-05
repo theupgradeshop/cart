@@ -44,6 +44,63 @@ function safeAttribution(a) {
     return void 0;
   }
 }
+var AFFILIATE_CODE = /^[A-Za-z0-9_-]{2,40}$/;
+var AFFILIATE_TEXT_MAX = 80;
+var AFFILIATE_MAX_KEYS = 8;
+var AFFILIATE_FUTURE_SKEW_MS = 5 * 60 * 1e3;
+var ISO_TIME = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.\d{1,9})?)?(Z|[+-](\d{2}):(\d{2}))$/;
+function affiliateRec(v) {
+  if (!isPlain(v)) return null;
+  try {
+    return Object.keys(v).length > AFFILIATE_MAX_KEYS ? null : v;
+  } catch {
+    return null;
+  }
+}
+function affiliateOwn(o, key) {
+  try {
+    return Object.prototype.hasOwnProperty.call(o, key) ? o[key] : void 0;
+  } catch {
+    return void 0;
+  }
+}
+function isoTime(text) {
+  const m = ISO_TIME.exec(text);
+  if (!m) return null;
+  const [year, month, day, hour, minute] = [m[1], m[2], m[3], m[4], m[5]].map(Number);
+  const second = m[6] === void 0 ? 0 : Number(m[6]);
+  const offsetHour = m[8] === void 0 ? 0 : Number(m[8]);
+  const offsetMinute = m[9] === void 0 ? 0 : Number(m[9]);
+  const daysInMonth = new Date(Date.UTC(year, month, 0)).getUTCDate();
+  if (month < 1 || month > 12 || day < 1 || day > daysInMonth || hour > 23 || minute > 59 || second > 59 || offsetHour > 23 || offsetMinute > 59) return null;
+  const d = new Date(text);
+  return Number.isNaN(d.getTime()) ? null : d;
+}
+function affiliateLink(v, now) {
+  const o = affiliateRec(v);
+  if (!o) return null;
+  const rawCode = affiliateOwn(o, "code");
+  const rawAt = affiliateOwn(o, "at");
+  if (typeof rawCode !== "string" || rawCode.length > AFFILIATE_TEXT_MAX) return null;
+  if (typeof rawAt !== "string" || rawAt.length > AFFILIATE_TEXT_MAX) return null;
+  const code = rawCode.trim();
+  if (!AFFILIATE_CODE.test(code)) return null;
+  const at = isoTime(rawAt.trim());
+  if (!at || at.getTime() > now + AFFILIATE_FUTURE_SKEW_MS) return null;
+  return { code: code.toUpperCase(), at: at.toISOString() };
+}
+function safeAffiliate(a, now = Date.now()) {
+  try {
+    const o = affiliateRec(a);
+    if (!o) return void 0;
+    const first = affiliateLink(affiliateOwn(o, "first"), now);
+    const last = affiliateLink(affiliateOwn(o, "last"), now);
+    if (!first && !last) return void 0;
+    return { ...first ? { first } : {}, ...last ? { last } : {} };
+  } catch {
+    return void 0;
+  }
+}
 function buildCartDoorBody(input) {
   const n = input.selectedInstallments;
   return compact({
@@ -60,7 +117,8 @@ function buildCartDoorBody(input) {
     selectedInstallments: typeof n === "number" && Number.isInteger(n) && n > 1 ? n : void 0,
     successUrl: input.successUrl,
     cancelUrl: input.cancelUrl,
-    attribution: safeAttribution(input.attribution)
+    attribution: safeAttribution(input.attribution),
+    affiliate: safeAffiliate(input.affiliate)
   });
 }
 function buildFunnelDoorBody(input) {
@@ -77,7 +135,8 @@ function buildFunnelDoorBody(input) {
     session_id: input.sessionId,
     visitor_id: input.visitorId,
     successUrl: input.successUrl,
-    cancelUrl: input.cancelUrl
+    cancelUrl: input.cancelUrl,
+    affiliate: safeAffiliate(input.affiliate)
   });
 }
 

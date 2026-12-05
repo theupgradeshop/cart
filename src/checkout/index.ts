@@ -33,6 +33,8 @@ export type {
   StoreBundleCheckoutEntry,
   Touch,
   Attribution,
+  AffiliateLink,
+  AffiliateLinks,
   StartCartCheckoutInput,
   StartFunnelCheckoutInput,
   StartCheckoutInput,
