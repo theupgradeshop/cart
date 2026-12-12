@@ -10,13 +10,64 @@ function isValidComposition(value: unknown): value is CartItemComposition {
   const composition = value as Record<string, unknown>;
   if (typeof composition.bundleSlug !== 'string') return false;
   if (!Array.isArray(composition.includedItems)) return false;
-  return composition.includedItems.every(
+  const itemsOk = composition.includedItems.every(
     item =>
       typeof item === 'object' &&
       item !== null &&
       typeof (item as Record<string, unknown>).slug === 'string' &&
       typeof (item as Record<string, unknown>).quantity === 'number'
   );
+  if (!itemsOk) return false;
+  // Editable bundles (v1.15.0): the two new fields are optional. A stored value that claims an edit but is malformed is
+  // invalid, and `migrateItemsArray` then drops the whole line (never read as the ordinary bundle, never as a half-known edit).
+  if (composition.editedBundle !== undefined && composition.editedBundle !== true) return false;
+  if (composition.extraSlugs !== undefined) {
+    if (composition.editedBundle !== true) return false;
+    if (!Array.isArray(composition.extraSlugs) || !composition.extraSlugs.every(s => typeof s === 'string' && s.length > 0)) return false;
+  }
+  return true;
+}
+
+export interface StoredRequirementState {
+  declined: string[];
+  autoAdded: string[];
+  links: Record<string, string[]>;
+}
+
+const cleanSlugs = (list: unknown): string[] =>
+  Array.isArray(list) ? Array.from(new Set(list.filter((s): s is string => typeof s === 'string' && s.length > 0))) : [];
+
+/**
+ * Reads the "Requires" bookkeeping out of a raw stored cart (v1.15.0): the declined list, the slugs a soft rule auto-added,
+ * and which products asked for each. It is a sibling of `migrateCartStorage` (whose return shape is unchanged): every stored
+ * shape that never carried them, the three bare arrays and an envelope without the keys, answers empty. Anything that is not
+ * the expected shape answers empty for that part; duplicates are dropped.
+ */
+export function readRequirementState(raw: string | null): StoredRequirementState {
+  const empty: StoredRequirementState = { declined: [], autoAdded: [], links: {} };
+  if (!raw) return empty;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return empty;
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return empty;
+  const envelope = parsed as Record<string, unknown>;
+  const links: Record<string, string[]> = {};
+  const rawLinks = envelope.requirementLinks;
+  if (typeof rawLinks === 'object' && rawLinks !== null && !Array.isArray(rawLinks)) {
+    for (const [slug, by] of Object.entries(rawLinks as Record<string, unknown>)) {
+      const list = cleanSlugs(by);
+      if (slug.length > 0 && list.length > 0) links[slug] = list;
+    }
+  }
+  return { declined: cleanSlugs(envelope.declinedRequirements), autoAdded: cleanSlugs(envelope.autoAddedRequirements), links };
+}
+
+/** The declined list alone (see `readRequirementState`). */
+export function readDeclinedRequirements(raw: string | null): string[] {
+  return readRequirementState(raw).declined;
 }
 
 /** Runtime guard for a stored `composedBundle` value — same untrusted-input posture as above. */
@@ -28,6 +79,10 @@ function isValidComposedBundle(value: unknown): value is ComposedCourseBundleCar
   if (typeof bundle.title !== 'string') return false;
   if (!Array.isArray(bundle.courseIds)) return false;
   return bundle.courseIds.every(id => typeof id === 'string');
+}
+
+function claimsEdit(value: unknown): boolean {
+  return typeof value === 'object' && value !== null && ('editedBundle' in value || 'extraSlugs' in value);
 }
 
 /** Migrates one raw item-array (any of the three known array formats) into current-format `CartItem[]`. */
@@ -64,6 +119,11 @@ function migrateItemsArray(parsed: Array<Record<string, unknown>>): CartItem[] {
   if (typeof first.slug === 'string' && typeof first.quantity === 'number') {
     return parsed
       .filter(item => typeof item.slug === 'string' && typeof item.quantity === 'number' && (item.quantity as number) > 0)
+      // A line that CLAIMS an edit (it carries `editedBundle` or `extraSlugs`) but whose composition does not validate is
+      // dropped: reading it as the ordinary bundle would quietly charge the whole price for what the buyer shortened. The
+      // buyer sees the line gone and adds the bundle again. Any other invalid composition keeps the old behaviour (the line
+      // loads without it).
+      .filter(item => !(claimsEdit(item.composition) && !isValidComposition(item.composition)))
       .map(item => {
         const result: CartItem = { slug: item.slug as string, quantity: item.quantity as number };
         if (typeof item.variantId === 'string') result.variantId = item.variantId;

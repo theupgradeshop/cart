@@ -24,6 +24,8 @@ const KNOWN: ReadonlySet<string> = new Set<CheckoutErrorKey>([
   'shipping_address_required',
   'bundle_price_changed',
   'bundle_item_unsupported',
+  'bundle_edit_unavailable',
+  'bundle_selection_invalid',
 ]);
 
 /** Every key a site must have a sentence for. */
@@ -50,6 +52,13 @@ export interface CheckoutCouponRefusal {
   coupons?: Array<{ code: string; discount: number }>;
 }
 
+/** Facts of an editable-bundle refusal (v1.15.0). Numbers and codes only, never the server's sentence. */
+export interface CheckoutBundleRefusal {
+  wholeTotalMinor?: number;
+  reason?: string;
+  ids?: string[];
+}
+
 export class CheckoutError extends Error {
   readonly [BRAND] = true;
   readonly key: CheckoutErrorKey;
@@ -65,14 +74,30 @@ export class CheckoutError extends Error {
   readonly coupons?: Array<{ code: string; discount: number }>;
   /** `bundle_price_changed` only: the selection's current server total, in minor units, so the site can re-show the price. */
   readonly totalMinor?: number;
+  /** `bundle_edit_unavailable` only: what the whole bundle with the chosen extras costs, in minor units. */
+  readonly wholeTotalMinor?: number;
+  /** `bundle_selection_invalid` only, and only when the dashboard sends it: the server's reason code. */
+  readonly reason?: string;
+  /** `bundle_selection_invalid` only, and only when the dashboard sends it: the products the reason names. */
+  readonly ids?: string[];
 
-  constructor(key: CheckoutErrorKey, status: number, items?: string[], coupon?: CheckoutCouponRefusal, totalMinor?: number) {
+  constructor(
+    key: CheckoutErrorKey,
+    status: number,
+    items?: string[],
+    coupon?: CheckoutCouponRefusal,
+    totalMinor?: number,
+    bundle?: CheckoutBundleRefusal
+  ) {
     super(key);
     if (items) this.items = items;
     if (coupon?.couponCode !== undefined) this.couponCode = coupon.couponCode;
     if (coupon?.conflictsWith !== undefined) this.conflictsWith = coupon.conflictsWith;
     if (coupon?.coupons !== undefined) this.coupons = coupon.coupons;
     if (totalMinor !== undefined) this.totalMinor = totalMinor;
+    if (bundle?.wholeTotalMinor !== undefined) this.wholeTotalMinor = bundle.wholeTotalMinor;
+    if (bundle?.reason !== undefined) this.reason = bundle.reason;
+    if (bundle?.ids !== undefined) this.ids = bundle.ids;
     this.name = 'CheckoutError';
     this.key = key;
     this.status = status;

@@ -9,9 +9,9 @@ import {
   useCallback,
   type ReactNode,
 } from 'react';
-import { CartContextValue, CartConfig, CartState, ComposedCourseBundleCartItem } from './types';
+import { CartContextValue, CartConfig, CartState, CartItemComposition, ComposedCourseBundleCartItem } from './types';
 import { cartReducer, initialCartState } from './cart-reducer';
-import { migrateCartStorage } from './migrate-storage';
+import { migrateCartStorage, readRequirementState } from './migrate-storage';
 
 // Internal context — exported so useCartProducts can read apiBaseUrl
 export const CartConfigContext = createContext<CartConfig>({
@@ -19,6 +19,15 @@ export const CartConfigContext = createContext<CartConfig>({
 });
 
 export const CartContext = createContext<CartContextValue | null>(null);
+
+/** The stored "Requires" bookkeeping: each key is written only when it holds something, so an unused cart keeps its bytes. */
+function requirementFields(state: Pick<CartState, 'declinedRequirements' | 'autoAddedRequirements' | 'requirementLinks'>) {
+  return {
+    ...(state.declinedRequirements.length > 0 ? { declinedRequirements: state.declinedRequirements } : {}),
+    ...(state.autoAddedRequirements.length > 0 ? { autoAddedRequirements: state.autoAddedRequirements } : {}),
+    ...(Object.keys(state.requirementLinks).length > 0 ? { requirementLinks: state.requirementLinks } : {}),
+  };
+}
 
 interface CartProviderProps {
   children: ReactNode;
@@ -44,15 +53,38 @@ export function CartProvider({
     try {
       const raw = localStorage.getItem(storageKey);
       const { items, composedBundle } = migrateCartStorage(raw);
+      const requirementState = readRequirementState(raw);
       if (items.length > 0) {
         dispatch({ type: 'LOAD_ITEMS', items });
       }
       if (composedBundle) {
         dispatch({ type: 'LOAD_COMPOSED_BUNDLE', composedBundle });
       }
+      const hasRequirementState =
+        requirementState.declined.length > 0 || requirementState.autoAdded.length > 0 || Object.keys(requirementState.links).length > 0;
+      if (hasRequirementState) {
+        dispatch({
+          type: 'LOAD_DECLINED_REQUIREMENTS',
+          slugs: requirementState.declined,
+          autoAdded: requirementState.autoAdded,
+          links: requirementState.links,
+        });
+      }
       if (items.length > 0 || composedBundle) {
-        // Re-save in current format (overwrites any legacy/old-envelope format)
-        localStorage.setItem(storageKey, JSON.stringify({ items, composedBundle }));
+        // Re-save in current format (overwrites any legacy/old-envelope format). The "Requires" bookkeeping is written only
+        // when it holds something, so a cart that never used it keeps its stored bytes.
+        localStorage.setItem(
+          storageKey,
+          JSON.stringify({
+            items,
+            composedBundle,
+            ...requirementFields({
+              declinedRequirements: requirementState.declined,
+              autoAddedRequirements: requirementState.autoAdded,
+              requirementLinks: requirementState.links,
+            }),
+          })
+        );
       }
     } catch {
       // localStorage unavailable (SSR, private mode) — proceed with empty cart
@@ -64,11 +96,18 @@ export function CartProvider({
   useEffect(() => {
     if (!hydrated) return;
     try {
-      localStorage.setItem(storageKey, JSON.stringify({ items: state.items, composedBundle: state.composedBundle }));
+      localStorage.setItem(
+        storageKey,
+        JSON.stringify({
+          items: state.items,
+          composedBundle: state.composedBundle,
+          ...requirementFields(state),
+        })
+      );
     } catch {
       // ignore
     }
-  }, [state.items, state.composedBundle, hydrated, storageKey]);
+  }, [state.items, state.composedBundle, state.declinedRequirements, state.autoAddedRequirements, state.requirementLinks, hydrated, storageKey]);
 
   const addItem = useCallback((slug: string, quantity = 1, variantId?: string) => {
     dispatch({ type: 'ADD_ITEM', slug, quantity, variantId });
@@ -97,6 +136,25 @@ export function CartProvider({
     dispatch({ type: 'CLEAR_COMPOSED_BUNDLE' });
   }, []);
 
+  const declineRequirement = useCallback((slug: string, requiredBy?: string) => {
+    dispatch({ type: 'DECLINE_REQUIREMENT', slug, ...(requiredBy ? { requiredBy } : {}) });
+  }, []);
+
+  const addRequiredItem = useCallback((slug: string, requiredBy: string | string[]) => {
+    dispatch({ type: 'ADD_REQUIRED_ITEM', slug, requiredBy: Array.isArray(requiredBy) ? requiredBy : [requiredBy] });
+  }, []);
+
+  const allowRequirement = useCallback((slug: string) => {
+    dispatch({ type: 'ALLOW_REQUIREMENT', slug });
+  }, []);
+
+  const setItemComposition = useCallback(
+    (slug: string, composition: CartItemComposition | undefined, variantId?: string) => {
+      dispatch({ type: 'SET_COMPOSITION', slug, composition, variantId });
+    },
+    []
+  );
+
   const openCart = useCallback(() => dispatch({ type: 'OPEN_CART' }), []);
   const closeCart = useCallback(() => dispatch({ type: 'CLOSE_CART' }), []);
   const toggleCart = useCallback(() => dispatch({ type: 'TOGGLE_CART' }), []);
@@ -114,6 +172,11 @@ export function CartProvider({
     clearCart,
     setComposedBundle,
     clearComposedBundle,
+    declinedRequirements: state.declinedRequirements,
+    declineRequirement,
+    addRequiredItem,
+    allowRequirement,
+    setItemComposition,
     openCart,
     closeCart,
     toggleCart,

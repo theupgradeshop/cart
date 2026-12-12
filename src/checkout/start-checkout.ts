@@ -1,6 +1,6 @@
 import { buildCartDoorBody, buildFunnelDoorBody } from './bodies';
 import { CheckoutError, checkoutErrorKey } from './errors';
-import type { CheckoutCouponRefusal } from './errors';
+import type { CheckoutBundleRefusal, CheckoutCouponRefusal } from './errors';
 import { storeOwnershipToken } from './storage';
 import { parseV2Response } from './validate';
 import type { StartCheckoutInput, StartCheckoutResult } from './types';
@@ -60,7 +60,7 @@ export async function startCheckout(input: StartCheckoutInput): Promise<StartChe
   }
 
   if (!res.ok) {
-    const b = json && typeof json === 'object' ? (json as { code?: unknown; items?: unknown; totalMinor?: unknown }) : {};
+    const b = json && typeof json === 'object' ? (json as { code?: unknown; items?: unknown; totalMinor?: unknown; wholeTotalMinor?: unknown; reason?: unknown; ids?: unknown }) : {};
     const key = checkoutErrorKey(res.status, b.code);
     const items =
       key === 'product_unavailable' && Array.isArray(b.items) && b.items.every((i) => typeof i === 'string')
@@ -70,7 +70,16 @@ export async function startCheckout(input: StartCheckoutInput): Promise<StartChe
       key === 'bundle_price_changed' && typeof b.totalMinor === 'number' && Number.isSafeInteger(b.totalMinor) && b.totalMinor >= 0
         ? b.totalMinor
         : undefined;
-    throw new CheckoutError(key, res.status, items, COUPON_KEYS.has(key) ? couponRefusal(json) : undefined, totalMinor);
+    const bundle: CheckoutBundleRefusal | undefined =
+      key === 'bundle_edit_unavailable' && typeof b.wholeTotalMinor === 'number' && Number.isSafeInteger(b.wholeTotalMinor) && b.wholeTotalMinor >= 0
+        ? { wholeTotalMinor: b.wholeTotalMinor }
+        : key === 'bundle_selection_invalid'
+          ? {
+              ...(typeof b.reason === 'string' ? { reason: b.reason } : {}),
+              ...(Array.isArray(b.ids) && b.ids.every((i) => typeof i === 'string') ? { ids: b.ids as string[] } : {}),
+            }
+          : undefined;
+    throw new CheckoutError(key, res.status, items, COUPON_KEYS.has(key) ? couponRefusal(json) : undefined, totalMinor, bundle);
   }
   const parsed = parseV2Response(json);
   if (!parsed) throw new CheckoutError('generic', res.status);

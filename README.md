@@ -39,7 +39,8 @@ nothing about the schema guarantees that stays true, so the shape has to
 express it from the start rather than needing a second migration later.
 
 This unit (U6.1) only lands the shape and its backward compatibility —
-nothing yet writes a `composition`. Building a bundle editor is still out of
+nothing yet writes a `composition` (since 1.15.0 `setItemComposition` does, and an edited bundle adds `editedBundle` and
+`extraSlugs`: see "Editable bundles and Requires" below). Building a bundle editor is still out of
 scope; **U6.2 (`useCartBundlePrice`, below) adds read-only pricing for a line
 that already carries one.**
 
@@ -57,6 +58,9 @@ that already carries one.**
   see "Composed course bundle" below.
 - `toStoreBundlesCheckoutFragment(cartItems, priceFor)` (`src/store-bundles-checkout.ts`, v1.11.0) —
   see "Edited store bundles at checkout" below.
+- `useCartEditedBundlePrice`, `quoteEditedBundle`, `couponsAfterBundleEdit`, `couponsExcludedForEditedBundle`,
+  `buildPrerequisitesBody`, `describeBundleRefusal` (from `/checkout`) and `useCart().setItemComposition` /
+  `declinedRequirements` / `declineRequirement` / `allowRequirement` (unreleased) — see "Editable bundles and Requires".
 - Bundle pricing engine (`src/bundle-engine.ts`) and `useBundleOffer`
   (`src/use-bundle-offer.ts`) — see "Course bundle pricing engine" below.
 - `useCartSuggestions(domain)` (`src/use-cart-suggestions.ts`) — cross-sell /
@@ -273,6 +277,188 @@ v1.10.0). A composed line whose quantity is not 1 is refused: a composition is o
 dashboard ignores the unknown `storeBundles` field, and the composed lines were removed from `items`: in a MIXED cart those
 lines go uncharged (the order holds only the loose lines), and a composed-only cart arrives with empty `items` and is refused
 with `cart_empty`. So the dashboard must ship first.
+
+## Unreleased: editable bundles and Requires (next minor, 1.15.0)
+
+The dashboard sells a bundle the buyer can change (take out the items the owner marked removable, add the bundle's priced
+extras) and lets the owner set "Requires" rules ("when this is in the cart, offer that one too"). This release is the cart
+side. Dashboard contract: `docs/api/modules/products.md` ("Edited bundle price", "Requires") and `checkout.md` ("Editable
+bundles"). The dashboard must carry all of it before a site takes this version; an older one ignores `bundleSlug`/`extras`
+and would charge an edited bundle wrongly.
+
+**Nothing changes for a site that never touches these.** A cart without a changed bundle sends byte-identical checkout and
+prerequisites bodies, stored carts of every earlier shape load, and no new request is made.
+
+### The cart line
+
+```ts
+composition?: {
+  bundleSlug: string;
+  includedItems: Array<{ slug: string; quantity: number }>; // an edited bundle: the items the buyer KEEPS
+  editedBundle?: true;                                      // 1.15.0: this bundle was changed
+  extraSlugs?: string[];                                    // 1.15.0: extras the buyer added (edited bundle only)
+}
+```
+
+`includedItems` of an edited bundle is the **kept** list, not a removed list. That is exactly what the price route and checkout
+take as `items`, and a kept list never needs the catalogue to be rebuilt (a removed list would silently keep an item the
+owner adds to the bundle later; the kept list makes the server answer `bundle_selection_invalid` or a new total instead).
+`editedBundle: true` is what routes the line to the edited-bundle price route and the `bundleSlug` checkout entry; an
+earlier rule-priced composition has no such flag and keeps its path. A stored line that claims an edit (it carries
+`editedBundle` or `extraSlugs`) but whose composition is malformed is **dropped from the cart on load**: reading it as the
+ordinary bundle would quietly charge the whole price for what the buyer shortened, so the buyer sees the line gone and adds
+the bundle again. Any other malformed composition loads as before (the line without it). `extraSlugs` is sent de-duplicated
+everywhere (price route, checkout `extras`, prerequisites `bundles`): the server refuses a list that names a slug twice.
+
+`useCart()` gains `setItemComposition(slug, composition | undefined, variantId?)`: it writes (or, with `undefined`, clears)
+a line's composition. A missing line is added with quantity 1; an existing line keeps its quantity. An edited bundle is
+sold one at a time: the checkout helpers refuse another quantity (`composed_quantity_unsupported`).
+
+### Pricing a changed bundle
+
+```ts
+const { priceFor, isLoading, error } = useCartEditedBundlePrice(domain);
+const entry = priceFor(item.slug, item.variantId);
+```
+
+`useCartEditedBundlePrice` is the sibling of `useCartBundlePrice` (which now skips edited lines and answers `not-composed`
+for them). A cart with no edited line makes no request. The request is `POST /api/public/store/bundle-rules/price` with
+`{ domain, bundleSlug, items: [{ productSlug, quantity }], extraSlugs? }` (`extraSlugs` only when there are some). `priceFor`
+answers:
+
+- `{ status: 'not-edited' }`: not an edited line, or no such line.
+- `{ status: 'not-loaded' }`: pending, or the last attempt failed (fail open, like the other cart hooks). An edited line
+  with no kept item sends no request and stays here: the site removes that line.
+- `{ status: 'priced', result }`: `result` is `{ kind: 'whole' | 'edited', totalMinor, wholeTotalMinor, couponsApply,
+  removedProductIds, lines }`. `totalMinor` is what checkout charges before any coupon and is the figure
+  `expectedTotalMinor` carries. `kind: 'whole'` means nothing was removed.
+- `{ status: 'refused', refusal }`: `refusal.code` is `bundle_selection_invalid` (`reason`, `ids?`), `bundle_edit_unavailable`
+  (`wholeTotalMinor`), `product_unavailable` (`items`) or `unavailable` (`status`, `serverCode?`: every other 4xx answer, such
+  as a 400 without a known code, 401/403, 404, 429 or the selling-module gate). Show it: for `unavailable` say the bundle
+  cannot be bought as chosen right now. Never fall back to the whole bundle silently. A 5xx or a network failure stays
+  `not-loaded` (fail open) and is asked again.
+
+`refresh(slug, variantId?)` (returned beside `priceFor`) asks the server again for one line, past the 60 s cache, and makes
+`priceFor` read `not-loaded` for that line until the answer lands, so a stale `expectedTotalMinor` is never sent. **Call it
+after checkout answered `bundle_price_changed`**: the cart does not re-price by itself, and without it every retry would send
+the old figure and be refused again.
+
+`quoteEditedBundle({ apiBaseUrl, domain, bundleSlug, items, extraSlugs? })` is the same call as a plain function (resolves
+to `{ status: 'priced' | 'refused', ... }`, rejects on a network failure). A site calls it **before the buyer confirms a
+removal**, when nothing is in the cart yet, to show the new total (`totalMinor` against `wholeTotalMinor`) and whether codes
+still apply (`couponsApply`).
+
+### Coupons
+
+An edited bundle's lines are outside the coupon base: `couponsApply: false`. Before the buyer confirms a removal, read
+`couponsApply` from `quoteEditedBundle` (or `couponsExcludedForEditedBundle(entry)` on a cart entry) and say it. After the
+change, `couponsAfterBundleEdit({ appliedCodes, items, editedPriceFor })` returns `{ stillFit, noLongerFit, reason,
+changedBundleExcluded }`: a code still fits while some other line can take it; when the only lines left are changed or
+rule-composed bundles every code is in `noLongerFit` and the site drops it with the reason instead of letting checkout refuse
+it: `reason: 'only_changed_bundles'` when a changed bundle is among those lines ("codes do not apply to a changed bundle"),
+`'only_composed_bundles'` when the cart holds only rule-priced composed bundles, which never took codes and which no edit of
+the buyer's caused (word it "codes do not apply to bundles"). It is advisory: checkout validates every code again, and an edited line whose
+price is not loaded never drops a code.
+
+### Checkout
+
+```ts
+const frag = toStoreBundlesCheckoutFragment(cartItems, priceFor, editedPriceFor); // editedPriceFor from useCartEditedBundlePrice
+if (!frag.ok) { /* 'price_not_loaded' | 'composed_quantity_unsupported' | 'edited_bundle_refused' (frag.slug, frag.refusal, frag.variantId?) */ }
+```
+
+An edited line becomes `{ items: <kept>, expectedTotalMinor, bundleSlug, extras? }` (`extras` left out when empty). Every
+other cart sends the entries it always sent. The third argument is optional; an edited line without it is
+`price_not_loaded`.
+
+The checkout refusals are typed for the site (`@upgradeshop/cart/checkout`): `describeBundleRefusal(error)` returns, or `null`
+for any other error:
+
+- `{ kind: 'edit_unavailable', wholeTotalMinor, offers: ['buy_whole', 'take_out'] }` (409 `bundle_edit_unavailable`): the
+  bundle can no longer be changed. Offer the whole bundle at `wholeTotalMinor` (`setItemComposition(slug, undefined)`) or
+  taking the line out. Never switch silently: the removed item would come back unannounced.
+- `{ kind: 'price_changed', totalMinor }` (409 `bundle_price_changed`, as before): show the new total and let the buyer
+  confirm, call `refresh(slug, variantId?)` from `useCartEditedBundlePrice` (it does not re-price by itself; until the new
+  answer lands the line is `not-loaded`, so nothing stale is sent), then retry.
+- `{ kind: 'selection_invalid', reason?, ids? }` (400 `bundle_selection_invalid`): the cart door's closed body carries no
+  `reason`; ask `quoteEditedBundle` for it, or take the line out.
+
+`CheckoutErrorKey` and `CHECKOUT_ERROR_KEYS` gain `bundle_edit_unavailable` and `bundle_selection_invalid`: a site that keeps
+a sentence per key needs two more. `CheckoutError` gains `wholeTotalMinor`, `reason` and `ids` (set only for those keys).
+
+### Requires
+
+`useCartPrerequisites(domain, buyerEmail?, options?)` now also reads `requiresMissing` (entries
+`{ product, prerequisite, mayAlreadyOwn }`) and `requiresDependencies` (`{ product, prerequisite }`) off the same response, and
+returns `requiresMissing`, `requiresAutoAdded` and `requiresDependencies` beside the hard ones. A response without them (an
+older dashboard) reads as empty lists. Hard `missing`, `autoAdded` and `dependencies` behave exactly as before.
+
+- **Request.** An edited bundle goes in `bundles: [{ slug, itemSlugs, extraSlugs }]` and its own line leaves `productSlugs`
+  (a whole bundle in `productSlugs` would count as all of its items). A cart of only edited bundles sends `bundles` alone.
+  Every other cart sends `{ domain, productSlugs }` (plus `buyerEmail` when given), the body it always sent.
+  `buildPrerequisitesBody` builds it, for a site's server route.
+- **Added once, with a notice.** A required product the cart lacks is added once at quantity 1, like a hard one, and listed in
+  `requiresAutoAdded` (one entry per product that asked for it). Two products that need the same required product add it
+  **once**, soft and hard alike. `mayAlreadyOwn: true` means the site did not prove who the buyer is: the notice says the
+  buyer may already own it and can remove it. After a reload the reason is `requiresDependencies`, never `requiresAutoAdded`.
+- **Declined list.** `useCart()` gains `declinedRequirements`, `declineRequirement(slug, requiredBy?)`, `allowRequirement(slug)`
+  and `addRequiredItem(slug, requiredBy)` (what the hook calls). The cart stores, with itself, the declined list
+  (`declinedRequirements`), the slugs a soft rule auto-added (`autoAddedRequirements`) and which products asked for each
+  (`requirementLinks`); each key is written only when it holds something, so a cart stored earlier loads with empty ones and
+  keeps its bytes. **Removing an auto-added required product (`removeItem`, or `updateQuantity` to 0) is itself the decline,
+  recorded by the cart, whether or not the hook is mounted:** it is not added again, not after a reload, and `requiresMissing`
+  leaves it out. A required product the buyer added or kept themselves is declined by the hook when the server reported it as
+  in the cart and it then leaves the cart while the product that asked for it is still there (the hook must be mounted for
+  that one; mount it in the cart and checkout). Only a required product that is itself a cart line, a bundle line or an
+  edited bundle's extra is watched: a requirement satisfied by what is INSIDE a bundle has nothing the buyer could remove and
+  is never declined. A declined entry lapses when no product that asked for it is left in the cart (an entry stored without
+  that information lasts until the cart is empty); an emptied cart forgets the list. `clearCart` empties it; call it after a
+  paid order so the next purchase starts fresh; adding the product with `addItem` takes it off the list. The list never
+  applies to the hard `missing` path.
+- **Proving the buyer (`contactId`).** The dashboard honours a `contactId` only on a request carrying the site's service key
+  (`x-service-key`). **The key never reaches the browser, so only a server route of the site may send it.** A site that proves
+  the buyer (a logged-in contact) points `options.endpoint` at its own server route. **That route takes the contact id from
+  its OWN session and overwrites whatever `contactId` the body carries; it never forwards the browser's value.** A forwarded
+  browser value, sent with the key, would let any visitor ask whether contact X owns product Y. The hook sends `contactId`
+  **only when `endpoint` is set** (to the dashboard directly it would be ignored at best), and a site that does not need it
+  simply leaves `contactId` out and lets the route add it. With proof, a "skip if owned" requirement the contact already
+  bought is left out. If the route answers 401/403 to a request with a contact id, the hook asks once more without it, so the
+  hard `missing` list is never emptied by a refused key.
+- Checkout never refuses an order for a soft requirement, so a failure here costs only the suggestion.
+
+### Limits worth knowing
+
+- **A bundle's own hard parent is gated only at checkout.** The prerequisites route reads the hard `missing` rule from cart
+  lines; a changed bundle travels as `bundles`, so a bundle product that itself has a hard parent is not reported missing
+  here. Checkout still refuses it. Sites show the checkout refusal for that case.
+- **Type changes to know about** (all in `types.ts`; `CartProvider` is the only producer, so only a site that builds its own
+  `CartContextValue` value, in tests for instance, has to add them): `CartContextValue` gains the required members
+  `declinedRequirements`, `declineRequirement`, `addRequiredItem`, `allowRequirement` and `setItemComposition`; `CartState`
+  gains `declinedRequirements`, `autoAddedRequirements` and `requirementLinks`; `CartAction` gains five variants;
+  `StoreBundlesCheckoutFragment` gains the failure `{ ok: false, reason: 'edited_bundle_refused', slug, variantId?, refusal }`
+  (a site that switches on `reason` handles it; `StoreBundlesFragmentRefusal` lists the key too); `EditedBundleRefusal` gains
+  `unavailable`; `CouponsAfterBundleEdit.reason` gains `only_composed_bundles`; `CartEditedBundlePriceEntry`'s hook gains
+  `refresh`.
+
+### What a site must render (one behaviour, one set of words)
+
+Sites word these in their own language from the same source sentences, and every site shows all of them:
+
+1. **Changing a bundle.** Items the owner marked removable have a remove control; extras can be added up to the owner's limit.
+   Before confirming a removal the buyer sees the new total next to the whole-bundle total and, when `couponsApply` is false,
+   "Discount codes do not apply to a changed bundle."
+2. **A required product that was added for the buyer.** It is in the cart with the notice "Added because <product> needs it."
+   (from `requiresDependencies`), with a remove control. When `mayAlreadyOwn` is true: "You may already have this. Remove it if you do."
+3. **Removing a required product** is allowed and final: it is not added again. If other lines still need it the buyer is
+   told once ("<product> works best with this. It stays out unless you add it back.") and `allowRequirement` plus `addItem` bring it back.
+4. **A codes notice** when `couponsAfterBundleEdit` lists `noLongerFit`: "This code no longer applies to your cart." and the code is removed.
+5. **A refused change at checkout:** `edit_unavailable`: "This bundle can no longer be changed. Buy the whole bundle for
+   <wholeTotal>, or take it out." (two buttons); `price_changed`: "The price changed to <total>. Confirm to continue.";
+   `selection_invalid`: "This selection is no longer available. Take it out or choose again." A price answer that is `refused` with
+   `unavailable`: "This bundle cannot be bought as chosen right now. Take it out or try again later." (never a spinner).
+
+Not proven here: nothing in this package has been run against the live dashboard; the tests that ship with it were written
+without being run.
 
 ## Unreleased: attribution on the cart door
 

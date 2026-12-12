@@ -113,7 +113,8 @@ async function fetchBundlePrice(
  *
  * `priceFor(slug, variantId?)` looks up a line's price by its cart identity (the same
  * `slug`+`variantId` key `cart-reducer.ts` uses):
- * - `{ status: 'not-composed' }` — the line has no `composition`, or doesn't exist.
+ * - `{ status: 'not-composed' }` — the line has no `composition`, or doesn't exist, or its composition is an edited
+ *   bundle (`editedBundle: true`; price those with `useCartEditedBundlePrice`).
  * - `{ status: 'not-loaded' }` — the request hasn't resolved yet (or the
  *   last attempt failed — fail-open, so a failure looks the same as "still pending" and never
  *   renders a stale or partial figure).
@@ -134,7 +135,8 @@ export function useCartBundlePrice(domain: string): {
 
   // Every line carrying a composition is priced; each included item's quantity travels in
   // the request (`items: [{ productSlug, quantity }]`), and the server's evaluator multiplies it.
-  const priceableLines = items.filter(i => i.composition);
+  // An edited bundle (`composition.editedBundle`) is priced by `useCartEditedBundlePrice`, never by the rule route.
+  const priceableLines = items.filter(i => i.composition && !i.composition.editedBundle);
 
   const [results, setResults] = useState<Map<string, CartBundlePriceResult>>(new Map());
   const [loadingKeys, setLoadingKeys] = useState<Set<string>>(new Set());
@@ -200,7 +202,7 @@ export function useCartBundlePrice(domain: string): {
   const priceFor = (slug: string, variantId?: string): CartBundlePriceEntry => {
     const key = itemKey(slug, variantId);
     const line = items.find(i => itemKey(i.slug, i.variantId) === key);
-    if (!line?.composition) return { status: 'not-composed' };
+    if (!line?.composition || line.composition.editedBundle) return { status: 'not-composed' };
     const contentKey = compositionKey(line.composition.bundleSlug, line.composition.includedItems);
     const result = results.get(contentKey);
     if (result) return { status: 'priced', result };
