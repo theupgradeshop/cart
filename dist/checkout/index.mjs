@@ -164,7 +164,9 @@ var KNOWN = /* @__PURE__ */ new Set([
   "installments_unavailable",
   "shipping_address_required",
   "bundle_price_changed",
-  "bundle_item_unsupported"
+  "bundle_item_unsupported",
+  "bundle_edit_unavailable",
+  "bundle_selection_invalid"
 ]);
 var CHECKOUT_ERROR_KEYS = [...KNOWN, "rate_limited", "network"];
 var BRAND = /* @__PURE__ */ Symbol.for("upgradeshop.checkout.error");
@@ -173,7 +175,7 @@ function isCheckoutError(e) {
 }
 var _a, _b;
 var CheckoutError = class extends (_b = Error, _a = BRAND, _b) {
-  constructor(key, status, items, coupon, totalMinor) {
+  constructor(key, status, items, coupon, totalMinor, bundle) {
     super(key);
     this[_a] = true;
     if (items) this.items = items;
@@ -181,6 +183,9 @@ var CheckoutError = class extends (_b = Error, _a = BRAND, _b) {
     if (coupon?.conflictsWith !== void 0) this.conflictsWith = coupon.conflictsWith;
     if (coupon?.coupons !== void 0) this.coupons = coupon.coupons;
     if (totalMinor !== void 0) this.totalMinor = totalMinor;
+    if (bundle?.wholeTotalMinor !== void 0) this.wholeTotalMinor = bundle.wholeTotalMinor;
+    if (bundle?.reason !== void 0) this.reason = bundle.reason;
+    if (bundle?.ids !== void 0) this.ids = bundle.ids;
     this.name = "CheckoutError";
     this.key = key;
     this.status = status;
@@ -326,7 +331,11 @@ async function startCheckout(input) {
     const key = checkoutErrorKey(res.status, b.code);
     const items = key === "product_unavailable" && Array.isArray(b.items) && b.items.every((i) => typeof i === "string") ? b.items : void 0;
     const totalMinor = key === "bundle_price_changed" && typeof b.totalMinor === "number" && Number.isSafeInteger(b.totalMinor) && b.totalMinor >= 0 ? b.totalMinor : void 0;
-    throw new CheckoutError(key, res.status, items, COUPON_KEYS.has(key) ? couponRefusal(json) : void 0, totalMinor);
+    const bundle = key === "bundle_edit_unavailable" && typeof b.wholeTotalMinor === "number" && Number.isSafeInteger(b.wholeTotalMinor) && b.wholeTotalMinor >= 0 ? { wholeTotalMinor: b.wholeTotalMinor } : key === "bundle_selection_invalid" ? {
+      ...typeof b.reason === "string" ? { reason: b.reason } : {},
+      ...Array.isArray(b.ids) && b.ids.every((i) => typeof i === "string") ? { ids: b.ids } : {}
+    } : void 0;
+    throw new CheckoutError(key, res.status, items, COUPON_KEYS.has(key) ? couponRefusal(json) : void 0, totalMinor, bundle);
   }
   const parsed = parseV2Response(json);
   if (!parsed) throw new CheckoutError("generic", res.status);
@@ -680,6 +689,26 @@ function useLinkCoupon(o) {
   }, [sig, o.appliedCode, o.hasTypedText, o.collecting]);
 }
 
+// src/checkout/bundle-refusal.ts
+var EDIT_UNAVAILABLE_OFFERS = ["buy_whole", "take_out"];
+function describeBundleRefusal(error) {
+  if (!isCheckoutError(error)) return null;
+  if (error.key === "bundle_edit_unavailable") {
+    return typeof error.wholeTotalMinor === "number" ? { kind: "edit_unavailable", wholeTotalMinor: error.wholeTotalMinor, offers: EDIT_UNAVAILABLE_OFFERS } : null;
+  }
+  if (error.key === "bundle_price_changed") {
+    return typeof error.totalMinor === "number" ? { kind: "price_changed", totalMinor: error.totalMinor } : null;
+  }
+  if (error.key === "bundle_selection_invalid") {
+    return {
+      kind: "selection_invalid",
+      ...error.reason !== void 0 ? { reason: error.reason } : {},
+      ...error.ids !== void 0 ? { ids: error.ids } : {}
+    };
+  }
+  return null;
+}
+
 // src/checkout/capabilities.ts
 function maxInstallmentsFor(total, capabilities) {
   const base = Number.isFinite(capabilities.installmentsMax) ? Math.max(1, Math.floor(capabilities.installmentsMax)) : 1;
@@ -702,6 +731,7 @@ export {
   buildCouponValidateBody,
   buildFunnelDoorBody,
   checkoutErrorKey,
+  describeBundleRefusal,
   getOrderForThankYou,
   isCheckoutError,
   maxInstallmentsFor,

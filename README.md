@@ -60,7 +60,7 @@ that already carries one.**
   see "Edited store bundles at checkout" below.
 - `useCartEditedBundlePrice`, `quoteEditedBundle`, `couponsAfterBundleEdit`, `couponsExcludedForEditedBundle`,
   `buildPrerequisitesBody`, `describeBundleRefusal` (from `/checkout`) and `useCart().setItemComposition` /
-  `declinedRequirements` / `declineRequirement` / `allowRequirement` (unreleased) — see "Editable bundles and Requires".
+  `declinedRequirements` / `declineRequirement` / `allowRequirement` (v1.15.0) — see "Editable bundles and Requires".
 - Bundle pricing engine (`src/bundle-engine.ts`) and `useBundleOffer`
   (`src/use-bundle-offer.ts`) — see "Course bundle pricing engine" below.
 - `useCartSuggestions(domain)` (`src/use-cart-suggestions.ts`) — cross-sell /
@@ -278,7 +278,7 @@ dashboard ignores the unknown `storeBundles` field, and the composed lines were 
 lines go uncharged (the order holds only the loose lines), and a composed-only cart arrives with empty `items` and is refused
 with `cart_empty`. So the dashboard must ship first.
 
-## Unreleased: editable bundles and Requires (next minor, 1.15.0)
+## v1.15.0: editable bundles and Requires
 
 The dashboard sells a bundle the buyer can change (take out the items the owner marked removable, add the bundle's priced
 extras) and lets the owner set "Requires" rules ("when this is in the cart, offer that one too"). This release is the cart

@@ -12,10 +12,23 @@ import { ReactNode } from 'react';
  */
 interface CartItemComposition {
     bundleSlug: string;
+    /**
+     * The items the line holds. For an edited bundle (`editedBundle: true`) this is the list of items the buyer KEEPS, each at
+     * the quantity the bundle holds: exactly what the price route and checkout take as `items`. The removed items are not
+     * stored (they are the bundle's items missing from this list), so nothing here can drift from the catalogue.
+     */
     includedItems: Array<{
         slug: string;
         quantity: number;
     }>;
+    /**
+     * Editable bundles (v1.15.0). True when the buyer changed this bundle (took items out and/or added extras): the line is
+     * priced by `useCartEditedBundlePrice` through the edited-bundle price route and sent as a `storeBundles` entry with
+     * `bundleSlug` and `extras`. Absent on every earlier composition, which keeps its rule-priced path unchanged.
+     */
+    editedBundle?: true;
+    /** Edited bundle only: the product slugs of the bundle's priced extras the buyer added (absent = none). */
+    extraSlugs?: string[];
 }
 /** Stored in localStorage — identity only, no price snapshot */
 interface CartItem {
@@ -81,6 +94,30 @@ interface CartContextValue {
     /** Replaces any existing composed-bundle line -- a cart holds at most one. */
     setComposedBundle: (bundle: ComposedCourseBundleCartItem) => void;
     clearComposedBundle: () => void;
+    /**
+     * Slugs of required products ("Requires") the buyer took out of the cart. `useCartPrerequisites` never adds them again.
+     * Stored with the cart, so it survives a reload; `[]` for a cart that never declined one.
+     */
+    declinedRequirements: string[];
+    /**
+     * Records a required product as declined (the hook does this by itself when the buyer removes one, and the cart does it
+     * on its own when the buyer removes a product that was auto-added as a requirement). `requiredBy` is the slug of the
+     * product whose rule asked for it: the entry lapses once no such product is left in the cart.
+     */
+    declineRequirement: (slug: string, requiredBy?: string) => void;
+    /**
+     * Adds a required product on behalf of a soft "Requires" rule (what `useCartPrerequisites` calls): quantity 1, never more
+     * (a line already in the cart is left alone), remembered WITH the cart as auto-added so that removing it later is a decline
+     * even when no hook is mounted. `requiredBy` names the product(s) whose rule asked for it.
+     */
+    addRequiredItem: (slug: string, requiredBy: string | string[]) => void;
+    /** Takes a slug off the declined list, so it can be offered and added again. Adding the product with `addItem` does this too. */
+    allowRequirement: (slug: string) => void;
+    /**
+     * Sets (or, with `undefined`, clears) the composition of one cart line. A line that does not exist yet is added with quantity 1;
+     * an existing line keeps its quantity (a composed line is sold one at a time: checkout helpers refuse another quantity).
+     */
+    setItemComposition: (slug: string, composition: CartItemComposition | undefined, variantId?: string) => void;
     openCart: () => void;
     closeCart: () => void;
     toggleCart: () => void;
@@ -145,11 +182,56 @@ interface MissingPrerequisite {
     product: PrerequisiteProduct;
     prerequisite: PrerequisiteProduct;
 }
-declare function useCartPrerequisites(domain: string, buyerEmail?: string): {
+/**
+ * A required product the cart does not hold ("Requires", v1.15.0): a soft rule the owner set, never a hard gate. The
+ * dashboard answers `mayAlreadyOwn: true` when the site did not prove who the buyer is and the rule is "skip if already
+ * owned": the buyer is told "you may already have this; remove it if so".
+ */
+interface RequiresMissingPrerequisite extends MissingPrerequisite {
+    mayAlreadyOwn: boolean;
+}
+/** A bundle the buyer changed, as the prerequisites route takes it: `bundles: [{ slug, itemSlugs, extraSlugs }]`. */
+interface PrerequisiteBundleInput {
+    slug: string;
+    itemSlugs: string[];
+    extraSlugs: string[];
+}
+interface UseCartPrerequisitesOptions {
+    /**
+     * The buyer's contact id, for a site that proves the buyer SERVER-SIDE. The dashboard honours a `contactId` only on a
+     * request that carries the site's service key (`x-service-key`); without the key it ignores the field. The key never
+     * reaches the browser, so only a server route of the site may send it: point `endpoint` at that route. The hook sends
+     * `contactId` ONLY when `endpoint` is set (to the dashboard directly it would be ignored at best). The site route must take
+     * the contact id from its OWN session and OVERWRITE whatever the body says, never forward the browser's value: a body
+     * contactId passed through with the key lets any visitor ask "does contact X own product Y".
+     */
+    contactId?: string;
+    /** Where to POST instead of `${apiBaseUrl}/api/public/cart/prerequisites`: the site's own server route (see `contactId`). */
+    endpoint?: string;
+}
+/**
+ * The POST body of the prerequisites route. A cart with no changed bundle and no contact id produces exactly
+ * `{ domain, productSlugs }` (plus `buyerEmail` when given), the body this hook has always sent. `productSlugs` is left
+ * out when empty: the route accepts a request that holds only `bundles`.
+ */
+declare function buildPrerequisitesBody(input: {
+    domain: string;
+    productSlugs: string[];
+    bundles?: PrerequisiteBundleInput[];
+    buyerEmail?: string;
+    contactId?: string;
+}): Record<string, unknown>;
+declare function useCartPrerequisites(domain: string, buyerEmail?: string, options?: UseCartPrerequisitesOptions): {
     missing: MissingPrerequisite[];
     autoAdded: MissingPrerequisite[];
     dependencies: MissingPrerequisite[];
     dependentsOf: (slug: string) => PrerequisiteProduct[];
+    /** "Requires" (v1.15.0): required products the cart does not hold, minus the ones the buyer declined. */
+    requiresMissing: RequiresMissingPrerequisite[];
+    /** The subset of `requiresMissing` this mounted instance added to the cart (empty again on every fresh mount). */
+    requiresAutoAdded: RequiresMissingPrerequisite[];
+    /** Required products the cart already holds: the "why is this here" line, recomputed by the server on every mount. */
+    requiresDependencies: MissingPrerequisite[];
     isLoading: boolean;
     error: Error | null;
 };
@@ -182,7 +264,8 @@ type CartBundlePriceEntry = {
  *
  * `priceFor(slug, variantId?)` looks up a line's price by its cart identity (the same
  * `slug`+`variantId` key `cart-reducer.ts` uses):
- * - `{ status: 'not-composed' }` — the line has no `composition`, or doesn't exist.
+ * - `{ status: 'not-composed' }` — the line has no `composition`, or doesn't exist, or its composition is an edited
+ *   bundle (`editedBundle: true`; price those with `useCartEditedBundlePrice`).
  * - `{ status: 'not-loaded' }` — the request hasn't resolved yet (or the
  *   last attempt failed — fail-open, so a failure looks the same as "still pending" and never
  *   renders a stale or partial figure).
@@ -193,6 +276,159 @@ declare function useCartBundlePrice(domain: string): {
     isLoading: boolean;
     error: Error | null;
 };
+
+/** One line of an edited bundle's price answer (the split the checkout charges). */
+interface EditedBundlePriceLine {
+    productSlug: string;
+    productId: string;
+    role: 'bundle' | 'item' | 'extra';
+    quantity: number;
+    effectiveUnitMinor: number;
+    unitChargedMinor: number;
+    chargedTotalMinor: number;
+}
+/** A successful answer of `POST /api/public/store/bundle-rules/price` with `bundleSlug`. */
+interface EditedBundlePriceResult {
+    /** `whole`: nothing was removed (the ordinary bundle line plus the extras; coupons apply). `edited`: the kept items as lines of their own. */
+    kind: 'whole' | 'edited';
+    /** What checkout charges for this selection before any coupon, in minor units. This is the figure `expectedTotalMinor` carries. */
+    totalMinor: number;
+    /** The whole bundle with the chosen extras, in minor units: what the buyer pays without the change. */
+    wholeTotalMinor: number;
+    /** False for `kind: 'edited'`: a coupon code does not apply to the changed bundle. Read it before the buyer confirms a removal. */
+    couponsApply: boolean;
+    removedProductIds: string[];
+    lines: EditedBundlePriceLine[];
+}
+/**
+ * The price route refused the selection. Never a silent switch to the whole bundle: the site shows the refusal.
+ * - `bundle_selection_invalid`: the selection is not one the bundle offers (`reason` is the server's code, e.g. `item_not_removable`,
+ *   `extras_over_max`; `ids` names the products where the server does).
+ * - `bundle_edit_unavailable`: the bundle can no longer be changed; `wholeTotalMinor` is what the whole bundle with the extras costs.
+ *   Offer the whole bundle or taking it out.
+ * - `product_unavailable`: the bundle, or an item the buyer keeps, is not sold (`items` lists the slugs).
+ * - `unavailable`: any other refusal in the 4xx range (a 400 without a known code such as `amount_too_large`, 401/403, 404,
+ *   429, the selling-module gate). `status` is the HTTP status, `code` the server's code when it sent one. The selection
+ *   cannot be priced right now: show that the bundle cannot be bought as chosen (never a spinner), and never fall back to the
+ *   whole bundle. A 5xx or a network failure is NOT this: it stays `not-loaded` (fail open) and is asked again.
+ */
+type EditedBundleRefusal = {
+    code: 'bundle_selection_invalid';
+    reason: string;
+    ids?: string[];
+} | {
+    code: 'bundle_edit_unavailable';
+    wholeTotalMinor: number;
+} | {
+    code: 'product_unavailable';
+    items: string[];
+} | {
+    code: 'unavailable';
+    status: number;
+    serverCode?: string;
+};
+type EditedBundleOutcome = {
+    status: 'priced';
+    result: EditedBundlePriceResult;
+} | {
+    status: 'refused';
+    refusal: EditedBundleRefusal;
+};
+type CartEditedBundlePriceEntry = 
+/** The line is not an edited bundle (no `composition.editedBundle`), or does not exist. */
+{
+    status: 'not-edited';
+}
+/** Not answered yet, or the last attempt failed (fail open: never a partial figure). */
+ | {
+    status: 'not-loaded';
+} | EditedBundleOutcome;
+interface QuoteEditedBundleInput {
+    apiBaseUrl: string;
+    domain: string;
+    bundleSlug: string;
+    /** The items the buyer KEEPS, each at the quantity the bundle holds. At least one. */
+    items: Array<{
+        slug: string;
+        quantity: number;
+    }>;
+    extraSlugs?: string[];
+}
+/**
+ * Prices ONE edited bundle through `POST /api/public/store/bundle-rules/price` with `bundleSlug` (the very function checkout
+ * calls for the same `storeBundles` entry). Resolves to a price or to a typed refusal; REJECTS on a network failure, an
+ * unrecognised non-ok answer or a malformed body, so a caller can fail open the way the cart hooks do.
+ *
+ * This is also what a site calls BEFORE the buyer confirms a removal (nothing is in the cart yet): the answer says what
+ * the total becomes (`totalMinor` against `wholeTotalMinor`) and whether coupon codes still apply (`couponsApply`).
+ */
+declare function quoteEditedBundle(input: QuoteEditedBundleInput): Promise<EditedBundleOutcome>;
+/**
+ * Prices every cart line whose `composition.editedBundle` is true, from the edited-bundle price route. The sibling of
+ * `useCartBundlePrice` (which skips these lines): a cart with no edited line issues NO request, and nothing here ever calls
+ * `addItem` or `removeItem`.
+ *
+ * `priceFor(slug, variantId?)` returns:
+ * - `{ status: 'not-edited' }`: the line has no edited composition, or does not exist.
+ * - `{ status: 'not-loaded' }`: pending, or the last attempt failed (fail open, like the other cart hooks). A line with no kept
+ *   item sends no request and stays here: the site removes such a line.
+ * - `{ status: 'priced', result }`: `result.totalMinor` is the figure checkout wants as `expectedTotalMinor`; `result.couponsApply`
+ *   is false when a removal made the bundle ineligible for coupon codes.
+ * - `{ status: 'refused', refusal }`: the server will not sell this selection (see `EditedBundleRefusal`). Show it; never fall
+ *   back to the whole bundle silently.
+ *
+ * After `bundle_price_changed` at checkout, call `refresh(slug, variantId?)`: the figure does not change by itself.
+ */
+declare function useCartEditedBundlePrice(domain: string): {
+    priceFor: (slug: string, variantId?: string) => CartEditedBundlePriceEntry;
+    /**
+     * Asks the server again for one line's price, bypassing the 60 s cache; until the answer lands `priceFor` reads
+     * `not-loaded` for that line (so a stale `expectedTotalMinor` is never sent). Call it after checkout answered
+     * `bundle_price_changed`: without it the cart keeps the old figure and every retry is refused again.
+     */
+    refresh: (slug: string, variantId?: string) => void;
+    isLoading: boolean;
+    error: Error | null;
+};
+
+/**
+ * Coupon codes and a changed bundle (editable bundles, v1.15.0). The dashboard keeps a changed bundle's lines out of the
+ * coupon base: its own discount is already in the price, and a code does not apply to it (`couponsApply: false` in the price
+ * answer). A code still works on the other lines of the cart. A cart whose ONLY lines are changed or composed bundles has
+ * nothing a code can apply to, and the server refuses the code (`NO_PRODUCTS`).
+ *
+ * This is advisory UI input, never the authority: checkout validates every code again. It answers from the cart and the
+ * price answers the site already holds.
+ */
+interface CouponsAfterBundleEdit {
+    /** Codes that can still apply to at least one line of the cart. */
+    stillFit: string[];
+    /** Codes with no line left to apply to: the site drops them and says why (`reason`), instead of letting checkout refuse them. */
+    noLongerFit: string[];
+    /**
+     * Why `noLongerFit` is non-empty, else null. `only_changed_bundles`: every line is a changed bundle (or a composed one) and
+     * at least one is a changed bundle a code does not apply to. `only_composed_bundles`: the cart holds only rule-priced
+     * composed bundles (no changed bundle), which never took codes: not something the buyer's edit caused, so the site words
+     * it as "codes do not apply to bundles" and not as "to a changed bundle".
+     */
+    reason: 'only_changed_bundles' | 'only_composed_bundles' | null;
+    /** True when at least one line of the cart is a changed bundle a code does not apply to: show "codes don't apply to a changed bundle". */
+    changedBundleExcluded: boolean;
+}
+/** True when the price answer says a code does not apply to this edited bundle. An answer not loaded yet is not a "no". */
+declare function couponsExcludedForEditedBundle(entry: CartEditedBundlePriceEntry): boolean;
+/**
+ * Which of the `appliedCodes` still fit once `items` (the cart AFTER the change) is what the buyer will pay for.
+ * A line takes a code when it has no `composition` at all, or is an edited bundle whose price answer says `couponsApply`
+ * (nothing removed: it is the ordinary bundle line plus extras). A rule-priced composed line (the earlier kind) never does.
+ * An edited line whose answer is not loaded or was refused does not decide: it is counted as able to take a code, so a
+ * pending answer never drops a code.
+ */
+declare function couponsAfterBundleEdit(input: {
+    appliedCodes: string[];
+    items: CartItem[];
+    editedPriceFor: (slug: string, variantId?: string) => CartEditedBundlePriceEntry;
+}): CouponsAfterBundleEdit;
 
 /**
  * Turns the cart's composed-course-bundle line (if any) into the checkout body fragment
@@ -219,13 +455,23 @@ interface StoreBundleCheckoutEntry {
     }>;
     /** The total the cart showed for this selection, in minor units (`useCartBundlePrice`'s `totalMinor`). */
     expectedTotalMinor: number;
+    /**
+     * Editable bundles (v1.15.0): the bundle product's slug. With it, `items` holds the items the buyer KEEPS (each at the quantity
+     * the bundle holds) and the server prices the change with the same function as the edited-bundle price route. Absent: the
+     * selection is a rule selection, exactly as before.
+     */
+    bundleSlug?: string;
+    /** With `bundleSlug` only: product slugs of the bundle's priced extras the buyer added. Left out when there are none. */
+    extras?: string[];
 }
 
 type StoreBundlesFragmentRefusal = 
 /** A composed line's server price is not loaded (pending, or its last attempt failed): never send a body without the figure. */
 'price_not_loaded'
 /** A composed line with a quantity other than 1: a composition is one bundle, copies are not defined. */
- | 'composed_quantity_unsupported';
+ | 'composed_quantity_unsupported'
+/** An edited bundle line whose price route answered with a refusal (see `refusal`): the site shows it, never sends the line. */
+ | 'edited_bundle_refused';
 type StoreBundlesCheckoutFragment = {
     ok: true;
     /** The cart lines that are NOT composed: these are the checkout request's `items`. The same array when there is no composed line. */
@@ -234,7 +480,14 @@ type StoreBundlesCheckoutFragment = {
     storeBundles: StoreBundleCheckoutEntry[] | undefined;
 } | {
     ok: false;
-    reason: StoreBundlesFragmentRefusal;
+    reason: 'price_not_loaded' | 'composed_quantity_unsupported';
+} | {
+    ok: false;
+    reason: 'edited_bundle_refused';
+    /** The cart line the price route refused. */
+    slug: string;
+    variantId?: string;
+    refusal: EditedBundleRefusal;
 };
 /**
  * Splits a cart into the checkout body's `items` and `storeBundles` (v1.11.0). A line carrying a `composition` (an
@@ -242,8 +495,13 @@ type StoreBundlesCheckoutFragment = {
  * the figure is the server price `useCartBundlePrice`'s `priceFor` returned for that line. The dashboard re-prices the
  * selection itself and refuses the order if its total differs, so this figure is a guard against a changed rule, never
  * a price. A cart with no composed line comes back unchanged.
+ *
+ * Editable bundles (v1.15.0): a line whose composition has `editedBundle: true` is priced by `useCartEditedBundlePrice`, so
+ * pass its `priceFor` as `editedPriceFor`. Its entry is `{ items: <the kept items>, expectedTotalMinor, bundleSlug, extras }`
+ * (`extras` only when the buyer added some). A cart with no edited line sends the very same entries as v1.14.0, byte for
+ * byte; an edited line with no `editedPriceFor` reads as `price_not_loaded`.
  */
-declare function toStoreBundlesCheckoutFragment(cartItems: CartItem[], priceFor: (slug: string, variantId?: string) => CartBundlePriceEntry): StoreBundlesCheckoutFragment;
+declare function toStoreBundlesCheckoutFragment(cartItems: CartItem[], priceFor: (slug: string, variantId?: string) => CartBundlePriceEntry, editedPriceFor?: (slug: string, variantId?: string) => CartEditedBundlePriceEntry): StoreBundlesCheckoutFragment;
 
 /**
  * Pure, framework-free bundle pricing engine for course bundles (D3,
@@ -560,4 +818,4 @@ declare function resolveCheckoutSelection(params: {
     quote: Quote;
 }): string[];
 
-export { type FixedQuote as BundleFixedQuote, type Nudge as BundleNudge, type BundleOffer, type BundleOfferResponse, type BundleOfferStatus, type Quote as BundleQuote, type CartBundlePriceEntry, type CartBundlePriceResult, type CartContextValue, type CartItem, type CartItemComposition, type CartProduct, CartProvider, type CartSuggestion, type CartSuggestionProduct, type CartSuggestionType, type CartSuggestionsResponse, type ComposedCourseBundleCartItem, type CountTier, type CourseDetail, type CoursesById, type EvaluationBasis, type FixedOffer, type FixedPriceTier, type FlatPercentageBasis, type Gap, type MatchedTierBasis, type MissingPrerequisite, type OfferPreset, type PerItemBasis, type PrerequisiteProduct, type PresetDerivedState, type ProductVariant, type RuleOffer, type StoreBundleCheckoutEntry, type StoreBundlesCheckoutFragment, type StoreBundlesFragmentRefusal, type UseBundleOfferResult, derivePresetState, fixedQuote, next, presetOwned, presetSelection, quote, quoteOne, quotePreset, resolveCheckoutSelection, sameSet, toComposedBundleCheckoutFragment, toStoreBundlesCheckoutFragment, useBundleOffer, useCart, useCartBundlePrice, useCartPrerequisites, useCartProducts, useCartSuggestions };
+export { type FixedQuote as BundleFixedQuote, type Nudge as BundleNudge, type BundleOffer, type BundleOfferResponse, type BundleOfferStatus, type Quote as BundleQuote, type CartBundlePriceEntry, type CartBundlePriceResult, type CartContextValue, type CartEditedBundlePriceEntry, type CartItem, type CartItemComposition, type CartProduct, CartProvider, type CartSuggestion, type CartSuggestionProduct, type CartSuggestionType, type CartSuggestionsResponse, type ComposedCourseBundleCartItem, type CountTier, type CouponsAfterBundleEdit, type CourseDetail, type CoursesById, type EditedBundleOutcome, type EditedBundlePriceLine, type EditedBundlePriceResult, type EditedBundleRefusal, type EvaluationBasis, type FixedOffer, type FixedPriceTier, type FlatPercentageBasis, type Gap, type MatchedTierBasis, type MissingPrerequisite, type OfferPreset, type PerItemBasis, type PrerequisiteBundleInput, type PrerequisiteProduct, type PresetDerivedState, type ProductVariant, type QuoteEditedBundleInput, type RequiresMissingPrerequisite, type RuleOffer, type StoreBundleCheckoutEntry, type StoreBundlesCheckoutFragment, type StoreBundlesFragmentRefusal, type UseBundleOfferResult, type UseCartPrerequisitesOptions, buildPrerequisitesBody, couponsAfterBundleEdit, couponsExcludedForEditedBundle, derivePresetState, fixedQuote, next, presetOwned, presetSelection, quote, quoteEditedBundle, quoteOne, quotePreset, resolveCheckoutSelection, sameSet, toComposedBundleCheckoutFragment, toStoreBundlesCheckoutFragment, useBundleOffer, useCart, useCartBundlePrice, useCartEditedBundlePrice, useCartPrerequisites, useCartProducts, useCartSuggestions };

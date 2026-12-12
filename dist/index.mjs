@@ -14,15 +14,79 @@ import {
 function itemKey(slug, variantId) {
   return variantId ? `${slug}::${variantId}` : slug;
 }
-var initialCartState = { items: [], composedBundle: null, isOpen: false };
+var initialCartState = {
+  items: [],
+  composedBundle: null,
+  declinedRequirements: [],
+  autoAddedRequirements: [],
+  requirementLinks: {},
+  isOpen: false
+};
+function presentSlugs(items) {
+  const present = /* @__PURE__ */ new Set();
+  for (const item of items) {
+    present.add(item.slug);
+    const c = item.composition;
+    if (!c) continue;
+    present.add(c.bundleSlug);
+    for (const i of c.includedItems) present.add(i.slug);
+    for (const e of c.extraSlugs ?? []) present.add(e);
+  }
+  return present;
+}
+function mergeLinks(links, slug, requiredBy) {
+  const known = links[slug] ?? [];
+  const merged = Array.from(/* @__PURE__ */ new Set([...known, ...requiredBy.filter(Boolean)]));
+  return merged.length === known.length ? links : { ...links, [slug]: merged };
+}
+function pruneRequirements(state) {
+  if (state.items.length === 0) {
+    if (state.declinedRequirements.length === 0 && state.autoAddedRequirements.length === 0 && Object.keys(state.requirementLinks).length === 0) return state;
+    return { ...state, declinedRequirements: [], autoAddedRequirements: [], requirementLinks: {} };
+  }
+  const present = presentSlugs(state.items);
+  const lapsed = (slug) => {
+    const by = state.requirementLinks[slug];
+    return by !== void 0 && by.length > 0 && !by.some((s) => present.has(s));
+  };
+  const declined = state.declinedRequirements.filter((s) => !lapsed(s));
+  const autoAdded = state.autoAddedRequirements.filter((s) => present.has(s));
+  const links = {};
+  for (const [slug, by] of Object.entries(state.requirementLinks)) {
+    if (declined.includes(slug) || autoAdded.includes(slug)) links[slug] = by;
+  }
+  if (declined.length === state.declinedRequirements.length && autoAdded.length === state.autoAddedRequirements.length && Object.keys(links).length === Object.keys(state.requirementLinks).length) {
+    return state;
+  }
+  return { ...state, declinedRequirements: declined, autoAddedRequirements: autoAdded, requirementLinks: links };
+}
+function afterRemoval(state, nextItems, slug) {
+  let next2 = { ...state, items: nextItems };
+  if (state.autoAddedRequirements.includes(slug) && !nextItems.some((i) => i.slug === slug)) {
+    const by = state.requirementLinks[slug];
+    const present = presentSlugs(nextItems);
+    const requirerStillHere = nextItems.length > 0 && (by === void 0 || by.length === 0 || by.some((s) => present.has(s)));
+    next2 = {
+      ...next2,
+      autoAddedRequirements: state.autoAddedRequirements.filter((s) => s !== slug),
+      ...requirerStillHere && !state.declinedRequirements.includes(slug) ? { declinedRequirements: [...state.declinedRequirements, slug] } : {}
+    };
+  }
+  return pruneRequirements(next2);
+}
 function cartReducer(state, action) {
   switch (action.type) {
     case "ADD_ITEM": {
       const key = itemKey(action.slug, action.variantId);
       const existing = state.items.find((i) => itemKey(i.slug, i.variantId) === key);
+      const wasDeclined = state.declinedRequirements.includes(action.slug);
+      const declinedRequirements = wasDeclined ? state.declinedRequirements.filter((s) => s !== action.slug) : state.declinedRequirements;
+      const requirementLinks = wasDeclined && !state.autoAddedRequirements.includes(action.slug) && action.slug in state.requirementLinks ? Object.fromEntries(Object.entries(state.requirementLinks).filter(([k]) => k !== action.slug)) : state.requirementLinks;
       if (existing) {
         return {
           ...state,
+          declinedRequirements,
+          requirementLinks,
           items: state.items.map(
             (i) => itemKey(i.slug, i.variantId) === key ? { ...i, quantity: i.quantity + action.quantity } : i
           )
@@ -30,6 +94,8 @@ function cartReducer(state, action) {
       }
       return {
         ...state,
+        declinedRequirements,
+        requirementLinks,
         items: [
           ...state.items,
           { slug: action.slug, quantity: action.quantity, ...action.variantId ? { variantId: action.variantId } : {} }
@@ -38,12 +104,12 @@ function cartReducer(state, action) {
     }
     case "REMOVE_ITEM": {
       const key = itemKey(action.slug, action.variantId);
-      return { ...state, items: state.items.filter((i) => itemKey(i.slug, i.variantId) !== key) };
+      return afterRemoval(state, state.items.filter((i) => itemKey(i.slug, i.variantId) !== key), action.slug);
     }
     case "UPDATE_QUANTITY": {
       const key = itemKey(action.slug, action.variantId);
       if (action.quantity <= 0) {
-        return { ...state, items: state.items.filter((i) => itemKey(i.slug, i.variantId) !== key) };
+        return afterRemoval(state, state.items.filter((i) => itemKey(i.slug, i.variantId) !== key), action.slug);
       }
       return {
         ...state,
@@ -53,7 +119,65 @@ function cartReducer(state, action) {
       };
     }
     case "CLEAR_CART":
-      return { ...state, items: [], composedBundle: null };
+      return { ...state, items: [], composedBundle: null, declinedRequirements: [], autoAddedRequirements: [], requirementLinks: {} };
+    case "SET_COMPOSITION": {
+      const key = itemKey(action.slug, action.variantId);
+      const existing = state.items.find((i) => itemKey(i.slug, i.variantId) === key);
+      if (existing) {
+        return pruneRequirements({
+          ...state,
+          items: state.items.map((i) => {
+            if (itemKey(i.slug, i.variantId) !== key) return i;
+            const { composition: _old, ...rest } = i;
+            return action.composition ? { ...rest, composition: action.composition } : rest;
+          })
+        });
+      }
+      if (!action.composition) return state;
+      return {
+        ...state,
+        items: [
+          ...state.items,
+          {
+            slug: action.slug,
+            quantity: 1,
+            ...action.variantId ? { variantId: action.variantId } : {},
+            composition: action.composition
+          }
+        ]
+      };
+    }
+    case "DECLINE_REQUIREMENT": {
+      const requirementLinks = action.requiredBy ? mergeLinks(state.requirementLinks, action.slug, [action.requiredBy]) : state.requirementLinks;
+      const autoAddedRequirements = state.autoAddedRequirements.includes(action.slug) ? state.autoAddedRequirements.filter((s) => s !== action.slug) : state.autoAddedRequirements;
+      if (state.declinedRequirements.includes(action.slug) && requirementLinks === state.requirementLinks && autoAddedRequirements === state.autoAddedRequirements) {
+        return state;
+      }
+      return {
+        ...state,
+        autoAddedRequirements,
+        requirementLinks,
+        declinedRequirements: state.declinedRequirements.includes(action.slug) ? state.declinedRequirements : [...state.declinedRequirements, action.slug]
+      };
+    }
+    case "ADD_REQUIRED_ITEM": {
+      if (state.items.some((i) => i.slug === action.slug)) return state;
+      return {
+        ...state,
+        items: [...state.items, { slug: action.slug, quantity: 1 }],
+        autoAddedRequirements: state.autoAddedRequirements.includes(action.slug) ? state.autoAddedRequirements : [...state.autoAddedRequirements, action.slug],
+        requirementLinks: mergeLinks(state.requirementLinks, action.slug, action.requiredBy)
+      };
+    }
+    case "ALLOW_REQUIREMENT":
+      return state.declinedRequirements.includes(action.slug) ? { ...state, declinedRequirements: state.declinedRequirements.filter((s) => s !== action.slug) } : state;
+    case "LOAD_DECLINED_REQUIREMENTS":
+      return {
+        ...state,
+        declinedRequirements: action.slugs,
+        autoAddedRequirements: action.autoAdded ?? [],
+        requirementLinks: action.links ?? {}
+      };
     case "SET_COMPOSED_BUNDLE":
       return { ...state, composedBundle: action.composedBundle };
     case "CLEAR_COMPOSED_BUNDLE":
@@ -79,9 +203,38 @@ function isValidComposition(value) {
   const composition = value;
   if (typeof composition.bundleSlug !== "string") return false;
   if (!Array.isArray(composition.includedItems)) return false;
-  return composition.includedItems.every(
+  const itemsOk = composition.includedItems.every(
     (item) => typeof item === "object" && item !== null && typeof item.slug === "string" && typeof item.quantity === "number"
   );
+  if (!itemsOk) return false;
+  if (composition.editedBundle !== void 0 && composition.editedBundle !== true) return false;
+  if (composition.extraSlugs !== void 0) {
+    if (composition.editedBundle !== true) return false;
+    if (!Array.isArray(composition.extraSlugs) || !composition.extraSlugs.every((s) => typeof s === "string" && s.length > 0)) return false;
+  }
+  return true;
+}
+var cleanSlugs = (list) => Array.isArray(list) ? Array.from(new Set(list.filter((s) => typeof s === "string" && s.length > 0))) : [];
+function readRequirementState(raw) {
+  const empty = { declined: [], autoAdded: [], links: {} };
+  if (!raw) return empty;
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return empty;
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return empty;
+  const envelope = parsed;
+  const links = {};
+  const rawLinks = envelope.requirementLinks;
+  if (typeof rawLinks === "object" && rawLinks !== null && !Array.isArray(rawLinks)) {
+    for (const [slug, by] of Object.entries(rawLinks)) {
+      const list = cleanSlugs(by);
+      if (slug.length > 0 && list.length > 0) links[slug] = list;
+    }
+  }
+  return { declined: cleanSlugs(envelope.declinedRequirements), autoAdded: cleanSlugs(envelope.autoAddedRequirements), links };
 }
 function isValidComposedBundle(value) {
   if (typeof value !== "object" || value === null) return false;
@@ -91,6 +244,9 @@ function isValidComposedBundle(value) {
   if (typeof bundle.title !== "string") return false;
   if (!Array.isArray(bundle.courseIds)) return false;
   return bundle.courseIds.every((id) => typeof id === "string");
+}
+function claimsEdit(value) {
+  return typeof value === "object" && value !== null && ("editedBundle" in value || "extraSlugs" in value);
 }
 function migrateItemsArray(parsed) {
   if (parsed.length === 0) return [];
@@ -113,7 +269,7 @@ function migrateItemsArray(parsed) {
     return parsed.filter((item) => typeof item.slug === "string" && typeof item.quantity === "number" && item.quantity > 0).map((item) => ({ slug: item.slug, quantity: item.quantity }));
   }
   if (typeof first.slug === "string" && typeof first.quantity === "number") {
-    return parsed.filter((item) => typeof item.slug === "string" && typeof item.quantity === "number" && item.quantity > 0).map((item) => {
+    return parsed.filter((item) => typeof item.slug === "string" && typeof item.quantity === "number" && item.quantity > 0).filter((item) => !(claimsEdit(item.composition) && !isValidComposition(item.composition))).map((item) => {
       const result = { slug: item.slug, quantity: item.quantity };
       if (typeof item.variantId === "string") result.variantId = item.variantId;
       if (isValidComposition(item.composition)) result.composition = item.composition;
@@ -146,6 +302,13 @@ var CartConfigContext = createContext({
   apiBaseUrl: "https://app.upgradeshop.ai"
 });
 var CartContext = createContext(null);
+function requirementFields(state) {
+  return {
+    ...state.declinedRequirements.length > 0 ? { declinedRequirements: state.declinedRequirements } : {},
+    ...state.autoAddedRequirements.length > 0 ? { autoAddedRequirements: state.autoAddedRequirements } : {},
+    ...Object.keys(state.requirementLinks).length > 0 ? { requirementLinks: state.requirementLinks } : {}
+  };
+}
 function CartProvider({
   children,
   storageKey,
@@ -157,14 +320,35 @@ function CartProvider({
     try {
       const raw = localStorage.getItem(storageKey);
       const { items, composedBundle } = migrateCartStorage(raw);
+      const requirementState = readRequirementState(raw);
       if (items.length > 0) {
         dispatch({ type: "LOAD_ITEMS", items });
       }
       if (composedBundle) {
         dispatch({ type: "LOAD_COMPOSED_BUNDLE", composedBundle });
       }
+      const hasRequirementState = requirementState.declined.length > 0 || requirementState.autoAdded.length > 0 || Object.keys(requirementState.links).length > 0;
+      if (hasRequirementState) {
+        dispatch({
+          type: "LOAD_DECLINED_REQUIREMENTS",
+          slugs: requirementState.declined,
+          autoAdded: requirementState.autoAdded,
+          links: requirementState.links
+        });
+      }
       if (items.length > 0 || composedBundle) {
-        localStorage.setItem(storageKey, JSON.stringify({ items, composedBundle }));
+        localStorage.setItem(
+          storageKey,
+          JSON.stringify({
+            items,
+            composedBundle,
+            ...requirementFields({
+              declinedRequirements: requirementState.declined,
+              autoAddedRequirements: requirementState.autoAdded,
+              requirementLinks: requirementState.links
+            })
+          })
+        );
       }
     } catch {
     }
@@ -173,10 +357,17 @@ function CartProvider({
   useEffect(() => {
     if (!hydrated) return;
     try {
-      localStorage.setItem(storageKey, JSON.stringify({ items: state.items, composedBundle: state.composedBundle }));
+      localStorage.setItem(
+        storageKey,
+        JSON.stringify({
+          items: state.items,
+          composedBundle: state.composedBundle,
+          ...requirementFields(state)
+        })
+      );
     } catch {
     }
-  }, [state.items, state.composedBundle, hydrated, storageKey]);
+  }, [state.items, state.composedBundle, state.declinedRequirements, state.autoAddedRequirements, state.requirementLinks, hydrated, storageKey]);
   const addItem = useCallback((slug, quantity = 1, variantId) => {
     dispatch({ type: "ADD_ITEM", slug, quantity, variantId });
   }, []);
@@ -199,6 +390,21 @@ function CartProvider({
   const clearComposedBundle = useCallback(() => {
     dispatch({ type: "CLEAR_COMPOSED_BUNDLE" });
   }, []);
+  const declineRequirement = useCallback((slug, requiredBy) => {
+    dispatch({ type: "DECLINE_REQUIREMENT", slug, ...requiredBy ? { requiredBy } : {} });
+  }, []);
+  const addRequiredItem = useCallback((slug, requiredBy) => {
+    dispatch({ type: "ADD_REQUIRED_ITEM", slug, requiredBy: Array.isArray(requiredBy) ? requiredBy : [requiredBy] });
+  }, []);
+  const allowRequirement = useCallback((slug) => {
+    dispatch({ type: "ALLOW_REQUIREMENT", slug });
+  }, []);
+  const setItemComposition = useCallback(
+    (slug, composition, variantId) => {
+      dispatch({ type: "SET_COMPOSITION", slug, composition, variantId });
+    },
+    []
+  );
   const openCart = useCallback(() => dispatch({ type: "OPEN_CART" }), []);
   const closeCart = useCallback(() => dispatch({ type: "CLOSE_CART" }), []);
   const toggleCart = useCallback(() => dispatch({ type: "TOGGLE_CART" }), []);
@@ -214,6 +420,11 @@ function CartProvider({
     clearCart,
     setComposedBundle,
     clearComposedBundle,
+    declinedRequirements: state.declinedRequirements,
+    declineRequirement,
+    addRequiredItem,
+    allowRequirement,
+    setItemComposition,
     openCart,
     closeCart,
     toggleCart
@@ -460,9 +671,19 @@ function useCartSuggestions(domain) {
 import { useCallback as useCallback3, useContext as useContext4, useEffect as useEffect4, useRef, useState as useState4 } from "react";
 var prerequisiteCache = /* @__PURE__ */ new Map();
 var CACHE_TTL_MS3 = 6e4;
-async function fetchPrerequisites(apiBaseUrl, domain, productSlugs, buyerEmail) {
+var EMPTY_RESULT = { missing: [], dependencies: [], requiresMissing: [], requiresDependencies: [] };
+function buildPrerequisitesBody(input) {
+  return {
+    domain: input.domain,
+    ...input.productSlugs.length > 0 || !input.bundles || input.bundles.length === 0 ? { productSlugs: input.productSlugs } : {},
+    ...input.buyerEmail ? { buyerEmail: input.buyerEmail } : {},
+    ...input.bundles && input.bundles.length > 0 ? { bundles: input.bundles } : {},
+    ...input.contactId ? { contactId: input.contactId } : {}
+  };
+}
+async function fetchPrerequisites(apiBaseUrl, domain, productSlugs, bundles, buyerEmail, options = {}) {
   const slugParam = productSlugs.join(",");
-  const cacheKey = `${apiBaseUrl}::${domain}::${slugParam}::${buyerEmail ?? ""}`;
+  const cacheKey = `${apiBaseUrl}::${domain}::${slugParam}::${buyerEmail ?? ""}::${JSON.stringify(bundles)}::${options.contactId ?? ""}::${options.endpoint ?? ""}`;
   const cached = prerequisiteCache.get(cacheKey);
   const now = Date.now();
   if (cached && !cached.promise && now - cached.timestamp < CACHE_TTL_MS3) {
@@ -471,21 +692,24 @@ async function fetchPrerequisites(apiBaseUrl, domain, productSlugs, buyerEmail) 
   if (cached?.promise) {
     return cached.promise;
   }
-  const promise = fetch(`${apiBaseUrl}/api/public/cart/prerequisites`, {
+  const promise = fetch(options.endpoint ?? `${apiBaseUrl}/api/public/cart/prerequisites`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      domain,
-      productSlugs,
-      ...buyerEmail ? { buyerEmail } : {}
-    })
-  }).then((res) => {
-    if (!res.ok) throw new Error(`Cart prerequisites API ${res.status}`);
-    return res.json();
-  }).then((json) => {
-    const data = {
-      missing: json.missing ?? [],
-      dependencies: json.dependencies ?? []
+    body: JSON.stringify(buildPrerequisitesBody({ domain, productSlugs, bundles, buyerEmail, contactId: options.contactId }))
+  }).then(async (res) => {
+    if (!res.ok) {
+      if ((res.status === 401 || res.status === 403) && options.contactId) {
+        return { retried: await fetchPrerequisites(apiBaseUrl, domain, productSlugs, bundles, buyerEmail, { endpoint: options.endpoint }) };
+      }
+      throw new Error(`Cart prerequisites API ${res.status}`);
+    }
+    return { json: await res.json() };
+  }).then((out) => {
+    const data = "retried" in out ? out.retried : {
+      missing: out.json.missing ?? [],
+      dependencies: out.json.dependencies ?? [],
+      requiresMissing: (out.json.requiresMissing ?? []).map((entry) => ({ ...entry, mayAlreadyOwn: entry.mayAlreadyOwn === true })),
+      requiresDependencies: out.json.requiresDependencies ?? []
     };
     prerequisiteCache.set(cacheKey, { data, timestamp: Date.now() });
     return data;
@@ -494,63 +718,148 @@ async function fetchPrerequisites(apiBaseUrl, domain, productSlugs, buyerEmail) 
     if (entry) prerequisiteCache.set(cacheKey, { ...entry, promise: void 0 });
   });
   prerequisiteCache.set(cacheKey, {
-    data: cached?.data ?? { missing: [], dependencies: [] },
+    data: cached?.data ?? EMPTY_RESULT,
     timestamp: cached?.timestamp ?? 0,
     promise
   });
   return promise;
 }
-function useCartPrerequisites(domain, buyerEmail) {
+function editedBundlesOf(items) {
+  const bySlug = /* @__PURE__ */ new Map();
+  for (const item of items) {
+    const c = item.composition;
+    if (!c?.editedBundle || bySlug.has(c.bundleSlug)) continue;
+    bySlug.set(c.bundleSlug, {
+      slug: c.bundleSlug,
+      itemSlugs: Array.from(new Set(c.includedItems.map((i) => i.slug))).sort(),
+      extraSlugs: Array.from(new Set(c.extraSlugs ?? [])).sort()
+    });
+  }
+  return Array.from(bySlug.values()).sort((a, b) => a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0);
+}
+function heldSlugsOf(items) {
+  const held = /* @__PURE__ */ new Set();
+  for (const item of items) {
+    held.add(item.slug);
+    if (item.composition?.editedBundle) {
+      held.add(item.composition.bundleSlug);
+      for (const extra of item.composition.extraSlugs ?? []) held.add(extra);
+    }
+  }
+  return held;
+}
+function slugsToAdd(entries, alreadyAdded) {
+  const out = [];
+  for (const entry of entries) {
+    const slug = entry.prerequisite.slug;
+    if (!alreadyAdded.has(slug) && !out.includes(slug)) out.push(slug);
+  }
+  return out;
+}
+function useCartPrerequisites(domain, buyerEmail, options) {
   const cartCtx = useContext4(CartContext);
   const config = useContext4(CartConfigContext);
   if (!cartCtx) throw new Error("useCartPrerequisites must be used inside <CartProvider>");
-  const { items, addItem } = cartCtx;
+  const { items, addItem, addRequiredItem, declinedRequirements, declineRequirement } = cartCtx;
   const { apiBaseUrl } = config;
+  const endpoint = options?.endpoint;
+  const contactId = endpoint ? options?.contactId : void 0;
   const [missing, setMissing] = useState4([]);
   const [autoAdded, setAutoAdded] = useState4([]);
   const [dependencies, setDependencies] = useState4([]);
+  const [rawRequiresMissing, setRawRequiresMissing] = useState4([]);
+  const [requiresAutoAdded, setRequiresAutoAdded] = useState4([]);
+  const [requiresDependencies, setRequiresDependencies] = useState4([]);
   const [isLoading, setIsLoading] = useState4(false);
   const [error, setError] = useState4(null);
   const autoAddedSlugsRef = useRef(/* @__PURE__ */ new Set());
-  const productSlugs = Array.from(new Set(items.map((i) => i.slug))).sort();
-  const slugKey = productSlugs.join(",");
+  const pendingDeclinesRef = useRef(/* @__PURE__ */ new Set());
+  for (const slug of declinedRequirements) pendingDeclinesRef.current.delete(slug);
+  const declinedRef = useRef(declinedRequirements);
+  declinedRef.current = [...declinedRequirements, ...Array.from(pendingDeclinesRef.current)];
+  const itemsRef = useRef(items);
+  itemsRef.current = items;
+  const requiredPairsRef = useRef([]);
+  const bundles = editedBundlesOf(items);
+  const productSlugs = Array.from(new Set(items.filter((i) => !i.composition?.editedBundle).map((i) => i.slug))).sort();
+  const slugKey = `${productSlugs.join(",")}${bundles.length > 0 ? `|${JSON.stringify(bundles)}` : ""}`;
   useEffect4(() => {
     let cancelled = false;
-    if (productSlugs.length === 0) {
+    if (productSlugs.length === 0 && bundles.length === 0) {
       setMissing([]);
       setAutoAdded([]);
       setDependencies([]);
+      setRawRequiresMissing([]);
+      setRequiresAutoAdded([]);
+      setRequiresDependencies([]);
+      requiredPairsRef.current = [];
       setError(null);
       return;
     }
     setIsLoading(true);
-    fetchPrerequisites(apiBaseUrl, domain, productSlugs, buyerEmail).then(({ missing: data, dependencies: deps }) => {
+    fetchPrerequisites(apiBaseUrl, domain, productSlugs, bundles, buyerEmail, { contactId, endpoint }).then(({ missing: data, dependencies: deps, requiresMissing: soft, requiresDependencies: softDeps }) => {
       if (cancelled) return;
       setMissing(data);
       setDependencies(deps);
+      setRawRequiresMissing(soft);
+      setRequiresDependencies(softDeps);
+      const heldNow = heldSlugsOf(itemsRef.current);
+      requiredPairsRef.current = softDeps.filter((pair) => heldNow.has(pair.prerequisite.slug));
       setError(null);
-      const toAdd = data.filter(
-        (entry) => !autoAddedSlugsRef.current.has(entry.prerequisite.slug)
-      );
-      if (toAdd.length > 0) {
-        toAdd.forEach((entry) => {
-          autoAddedSlugsRef.current.add(entry.prerequisite.slug);
-          addItem(entry.prerequisite.slug, 1);
+      const hardSlugs = slugsToAdd(data, autoAddedSlugsRef.current);
+      if (hardSlugs.length > 0) {
+        const toAdd = data.filter((entry) => hardSlugs.includes(entry.prerequisite.slug));
+        hardSlugs.forEach((slug) => {
+          autoAddedSlugsRef.current.add(slug);
+          addItem(slug, 1);
         });
         setAutoAdded((prev) => [...prev, ...toAdd]);
+      }
+      const softCandidates = soft.filter((entry) => !declinedRef.current.includes(entry.prerequisite.slug));
+      const softSlugs = slugsToAdd(softCandidates, autoAddedSlugsRef.current);
+      if (softSlugs.length > 0) {
+        const softToAdd = softCandidates.filter((entry) => softSlugs.includes(entry.prerequisite.slug));
+        softSlugs.forEach((slug) => {
+          autoAddedSlugsRef.current.add(slug);
+          addRequiredItem(slug, softToAdd.filter((e) => e.prerequisite.slug === slug).map((e) => e.product.slug));
+        });
+        setRequiresAutoAdded((prev) => [...prev, ...softToAdd]);
+        requiredPairsRef.current = [
+          ...requiredPairsRef.current,
+          ...softToAdd.map(({ product, prerequisite }) => ({ product, prerequisite }))
+        ];
       }
     }).catch((err) => {
       if (cancelled) return;
       setError(err instanceof Error ? err : new Error(String(err)));
       setMissing([]);
       setDependencies([]);
+      setRawRequiresMissing([]);
+      setRequiresDependencies([]);
+      requiredPairsRef.current = [];
     }).finally(() => {
       if (!cancelled) setIsLoading(false);
     });
     return () => {
       cancelled = true;
     };
-  }, [slugKey, apiBaseUrl, domain, buyerEmail]);
+  }, [slugKey, apiBaseUrl, domain, buyerEmail, contactId, endpoint]);
+  useEffect4(() => {
+    if (requiredPairsRef.current.length === 0) return;
+    const held = heldSlugsOf(items);
+    const stillPaired = [];
+    for (const pair of requiredPairsRef.current) {
+      if (held.has(pair.prerequisite.slug)) {
+        stillPaired.push(pair);
+      } else if (held.has(pair.product.slug)) {
+        pendingDeclinesRef.current.add(pair.prerequisite.slug);
+        declinedRef.current = [...declinedRef.current, pair.prerequisite.slug];
+        declineRequirement(pair.prerequisite.slug, pair.product.slug);
+      }
+    }
+    requiredPairsRef.current = stillPaired;
+  }, [items, declineRequirement]);
+  const requiresMissing = rawRequiresMissing.filter((entry) => !declinedRequirements.includes(entry.prerequisite.slug));
   const dependentsOf = useCallback3(
     (slug) => {
       const seenIds = /* @__PURE__ */ new Set();
@@ -565,7 +874,17 @@ function useCartPrerequisites(domain, buyerEmail) {
     },
     [dependencies]
   );
-  return { missing, autoAdded, dependencies, dependentsOf, isLoading, error };
+  return {
+    missing,
+    autoAdded,
+    dependencies,
+    dependentsOf,
+    requiresMissing,
+    requiresAutoAdded,
+    requiresDependencies,
+    isLoading,
+    error
+  };
 }
 
 // src/use-cart-bundle-price.ts
@@ -622,7 +941,7 @@ function useCartBundlePrice(domain) {
   if (!cartCtx) throw new Error("useCartBundlePrice must be used inside <CartProvider>");
   const { items } = cartCtx;
   const { apiBaseUrl } = config;
-  const priceableLines = items.filter((i) => i.composition);
+  const priceableLines = items.filter((i) => i.composition && !i.composition.editedBundle);
   const [results, setResults] = useState5(/* @__PURE__ */ new Map());
   const [loadingKeys, setLoadingKeys] = useState5(/* @__PURE__ */ new Set());
   const [error, setError] = useState5(null);
@@ -667,13 +986,227 @@ function useCartBundlePrice(domain) {
   const priceFor = (slug, variantId) => {
     const key = itemKey(slug, variantId);
     const line = items.find((i) => itemKey(i.slug, i.variantId) === key);
-    if (!line?.composition) return { status: "not-composed" };
+    if (!line?.composition || line.composition.editedBundle) return { status: "not-composed" };
     const contentKey = compositionKey(line.composition.bundleSlug, line.composition.includedItems);
     const result = results.get(contentKey);
     if (result) return { status: "priced", result };
     return { status: "not-loaded" };
   };
   return { priceFor, isLoading: loadingKeys.size > 0, error };
+}
+
+// src/use-cart-edited-bundle-price.ts
+import { useCallback as useCallback4, useContext as useContext6, useEffect as useEffect6, useState as useState6 } from "react";
+var editedPriceCache = /* @__PURE__ */ new Map();
+var CACHE_TTL_MS5 = 6e4;
+function selectionKey(bundleSlug, items, extraSlugs) {
+  const kept = items.map((i) => `${i.slug}:${i.quantity}`).sort().join(",");
+  return `${bundleSlug}::${kept}::${[...extraSlugs].sort().join(",")}`;
+}
+function compositionKeyOf(c) {
+  return selectionKey(c.bundleSlug, c.includedItems, c.extraSlugs ?? []);
+}
+var isStringArray = (v) => Array.isArray(v) && v.every((x) => typeof x === "string");
+function parseResult(json) {
+  const total = json.totalMinor;
+  const whole = json.wholeTotalMinor;
+  if (typeof total !== "number" || !Number.isFinite(total) || typeof whole !== "number" || !Number.isFinite(whole)) {
+    throw new Error("Edited bundle price: malformed answer");
+  }
+  const lines = Array.isArray(json.lines) ? json.lines.filter((l) => l && typeof l.productSlug === "string").map((l) => ({
+    productSlug: l.productSlug,
+    productId: typeof l.productId === "string" ? l.productId : "",
+    role: l.role === "bundle" || l.role === "extra" ? l.role : "item",
+    quantity: typeof l.quantity === "number" ? l.quantity : 1,
+    effectiveUnitMinor: typeof l.effectiveUnitMinor === "number" ? l.effectiveUnitMinor : 0,
+    unitChargedMinor: typeof l.unitChargedMinor === "number" ? l.unitChargedMinor : 0,
+    chargedTotalMinor: typeof l.chargedTotalMinor === "number" ? l.chargedTotalMinor : 0
+  })) : [];
+  return {
+    kind: json.kind === "edited" ? "edited" : "whole",
+    totalMinor: total,
+    wholeTotalMinor: whole,
+    couponsApply: json.couponsApply === true,
+    removedProductIds: isStringArray(json.removedProductIds) ? json.removedProductIds : [],
+    lines
+  };
+}
+function parseRefusal(status, json) {
+  const b = json && typeof json === "object" ? json : {};
+  if (status === 400 && b.code === "bundle_selection_invalid") {
+    return {
+      code: "bundle_selection_invalid",
+      reason: typeof b.reason === "string" ? b.reason : "input_invalid",
+      ...isStringArray(b.ids) ? { ids: b.ids } : {}
+    };
+  }
+  if (status === 409 && b.code === "bundle_edit_unavailable" && typeof b.wholeTotalMinor === "number" && Number.isFinite(b.wholeTotalMinor)) {
+    return { code: "bundle_edit_unavailable", wholeTotalMinor: b.wholeTotalMinor };
+  }
+  if (status === 400 && b.code === "product_unavailable") {
+    return { code: "product_unavailable", items: isStringArray(b.items) ? b.items : [] };
+  }
+  if (status >= 400 && status < 500 && status !== 408) {
+    return { code: "unavailable", status, ...typeof b.code === "string" ? { serverCode: b.code } : {} };
+  }
+  return null;
+}
+function forgetQuote(apiBaseUrl, domain, composition) {
+  editedPriceCache.delete(`${apiBaseUrl}::${domain}::${selectionKey(composition.bundleSlug, composition.includedItems, Array.from(new Set(composition.extraSlugs ?? [])))}`);
+}
+async function quoteEditedBundle(input) {
+  const extraSlugs = Array.from(new Set(input.extraSlugs ?? []));
+  const cacheKey = `${input.apiBaseUrl}::${input.domain}::${selectionKey(input.bundleSlug, input.items, extraSlugs)}`;
+  const cached = editedPriceCache.get(cacheKey);
+  const now = Date.now();
+  if (cached?.data && !cached.promise && now - cached.timestamp < CACHE_TTL_MS5) {
+    return { status: "priced", result: cached.data };
+  }
+  if (cached?.promise) return cached.promise;
+  const promise = fetch(`${input.apiBaseUrl}/api/public/store/bundle-rules/price`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      domain: input.domain,
+      bundleSlug: input.bundleSlug,
+      items: input.items.map((i) => ({ productSlug: i.slug, quantity: i.quantity })),
+      ...extraSlugs.length > 0 ? { extraSlugs } : {}
+    })
+  }).then(async (res) => {
+    let json = null;
+    try {
+      json = await res.json();
+    } catch {
+    }
+    if (!res.ok) {
+      const refusal = parseRefusal(res.status, json);
+      if (refusal) return { status: "refused", refusal };
+      throw new Error(`Edited bundle price API ${res.status}`);
+    }
+    const result = parseResult(json && typeof json === "object" ? json : {});
+    editedPriceCache.set(cacheKey, { data: result, timestamp: Date.now() });
+    return { status: "priced", result };
+  }).finally(() => {
+    const entry = editedPriceCache.get(cacheKey);
+    if (entry) {
+      if (entry.data) editedPriceCache.set(cacheKey, { ...entry, promise: void 0 });
+      else editedPriceCache.delete(cacheKey);
+    }
+  });
+  editedPriceCache.set(cacheKey, { data: cached?.data, timestamp: cached?.timestamp ?? 0, promise });
+  return promise;
+}
+function useCartEditedBundlePrice(domain) {
+  const cartCtx = useContext6(CartContext);
+  const config = useContext6(CartConfigContext);
+  if (!cartCtx) throw new Error("useCartEditedBundlePrice must be used inside <CartProvider>");
+  const { items } = cartCtx;
+  const { apiBaseUrl } = config;
+  const editedLines = items.filter((i) => i.composition?.editedBundle && i.composition.includedItems.length > 0);
+  const [outcomes, setOutcomes] = useState6(/* @__PURE__ */ new Map());
+  const [loadingKeys, setLoadingKeys] = useState6(/* @__PURE__ */ new Set());
+  const [error, setError] = useState6(null);
+  const compKey = editedLines.map((i) => compositionKeyOf(i.composition)).sort().join("|");
+  const [refreshTick, setRefreshTick] = useState6(0);
+  useEffect6(() => {
+    let cancelled = false;
+    if (editedLines.length === 0) {
+      setLoadingKeys(/* @__PURE__ */ new Set());
+      return;
+    }
+    const byContent = /* @__PURE__ */ new Map();
+    for (const line of editedLines) {
+      const key = compositionKeyOf(line.composition);
+      if (!byContent.has(key)) byContent.set(key, line.composition);
+    }
+    setLoadingKeys(new Set(byContent.keys()));
+    for (const [key, composition] of byContent) {
+      quoteEditedBundle({
+        apiBaseUrl,
+        domain,
+        bundleSlug: composition.bundleSlug,
+        items: composition.includedItems,
+        extraSlugs: composition.extraSlugs
+      }).then((outcome) => {
+        if (cancelled) return;
+        setOutcomes((prev) => {
+          const next2 = new Map(prev);
+          next2.set(key, outcome);
+          return next2;
+        });
+        setError(null);
+      }).catch((err) => {
+        if (cancelled) return;
+        setError(err instanceof Error ? err : new Error(String(err)));
+      }).finally(() => {
+        if (cancelled) return;
+        setLoadingKeys((prev) => {
+          const next2 = new Set(prev);
+          next2.delete(key);
+          return next2;
+        });
+      });
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [compKey, apiBaseUrl, domain, refreshTick]);
+  const refresh = useCallback4(
+    (slug, variantId) => {
+      const key = itemKey(slug, variantId);
+      const line = items.find((i) => itemKey(i.slug, i.variantId) === key);
+      if (!line?.composition?.editedBundle) return;
+      forgetQuote(apiBaseUrl, domain, line.composition);
+      const contentKey = compositionKeyOf(line.composition);
+      setOutcomes((prev) => {
+        if (!prev.has(contentKey)) return prev;
+        const next2 = new Map(prev);
+        next2.delete(contentKey);
+        return next2;
+      });
+      setRefreshTick((n) => n + 1);
+    },
+    [items, apiBaseUrl, domain]
+  );
+  const priceFor = (slug, variantId) => {
+    const key = itemKey(slug, variantId);
+    const line = items.find((i) => itemKey(i.slug, i.variantId) === key);
+    if (!line?.composition?.editedBundle) return { status: "not-edited" };
+    const outcome = outcomes.get(compositionKeyOf(line.composition));
+    return outcome ?? { status: "not-loaded" };
+  };
+  return { priceFor, refresh, isLoading: loadingKeys.size > 0, error };
+}
+
+// src/bundle-coupons.ts
+function couponsExcludedForEditedBundle(entry) {
+  return entry.status === "priced" && !entry.result.couponsApply;
+}
+function couponsAfterBundleEdit(input) {
+  let changedBundleExcluded = false;
+  let couponableLine = false;
+  for (const line of input.items) {
+    if (!line.composition) {
+      couponableLine = true;
+      continue;
+    }
+    if (line.composition.editedBundle) {
+      const entry = input.editedPriceFor(line.slug, line.variantId);
+      if (couponsExcludedForEditedBundle(entry)) changedBundleExcluded = true;
+      else couponableLine = true;
+      continue;
+    }
+  }
+  const codes = input.appliedCodes;
+  if (codes.length === 0 || couponableLine || input.items.length === 0) {
+    return { stillFit: [...codes], noLongerFit: [], reason: null, changedBundleExcluded };
+  }
+  return {
+    stillFit: [],
+    noLongerFit: [...codes],
+    reason: changedBundleExcluded ? "only_changed_bundles" : "only_composed_bundles",
+    changedBundleExcluded
+  };
 }
 
 // src/composed-bundle.ts
@@ -683,16 +1216,38 @@ function toComposedBundleCheckoutFragment(composedBundle) {
 }
 
 // src/store-bundles-checkout.ts
-function toStoreBundlesCheckoutFragment(cartItems, priceFor) {
+function toStoreBundlesCheckoutFragment(cartItems, priceFor, editedPriceFor) {
   const composed = cartItems.filter((i) => i.composition);
   if (composed.length === 0) return { ok: true, items: cartItems, storeBundles: void 0 };
   const storeBundles = [];
   for (const line of composed) {
     if (line.quantity !== 1) return { ok: false, reason: "composed_quantity_unsupported" };
+    const composition = line.composition;
+    if (composition.editedBundle) {
+      const entry = editedPriceFor ? editedPriceFor(line.slug, line.variantId) : { status: "not-loaded" };
+      if (entry.status === "refused") {
+        return {
+          ok: false,
+          reason: "edited_bundle_refused",
+          slug: line.slug,
+          ...line.variantId ? { variantId: line.variantId } : {},
+          refusal: entry.refusal
+        };
+      }
+      if (entry.status !== "priced") return { ok: false, reason: "price_not_loaded" };
+      const extras = Array.from(new Set(composition.extraSlugs ?? []));
+      storeBundles.push({
+        items: composition.includedItems.map((i) => ({ productSlug: i.slug, quantity: i.quantity })),
+        expectedTotalMinor: entry.result.totalMinor,
+        bundleSlug: composition.bundleSlug,
+        ...extras.length > 0 ? { extras } : {}
+      });
+      continue;
+    }
     const priced = priceFor(line.slug, line.variantId);
     if (priced.status !== "priced") return { ok: false, reason: "price_not_loaded" };
     storeBundles.push({
-      items: line.composition.includedItems.map((i) => ({ productSlug: i.slug, quantity: i.quantity })),
+      items: composition.includedItems.map((i) => ({ productSlug: i.slug, quantity: i.quantity })),
       expectedTotalMinor: priced.result.totalMinor
     });
   }
@@ -920,7 +1475,7 @@ function fixedQuote(offer, coursesById) {
 }
 
 // src/use-bundle-offer.ts
-import { useCallback as useCallback4, useEffect as useEffect6, useMemo, useRef as useRef2, useState as useState6 } from "react";
+import { useCallback as useCallback5, useEffect as useEffect7, useMemo, useRef as useRef2, useState as useState7 } from "react";
 
 // src/bundle-presets.ts
 function sameSet(a, b) {
@@ -951,11 +1506,11 @@ function resolveCheckoutSelection(params) {
 
 // src/use-bundle-offer.ts
 function useBundleOffer(url) {
-  const [state, setState] = useState6({ status: "loading" });
-  const [sel, setSelState] = useState6([]);
-  const [preset, setPresetState] = useState6(null);
+  const [state, setState] = useState7({ status: "loading" });
+  const [sel, setSelState] = useState7([]);
+  const [preset, setPresetState] = useState7(null);
   const requestIdRef = useRef2(0);
-  useEffect6(() => {
+  useEffect7(() => {
     let cancelled = false;
     const requestId = ++requestIdRef.current;
     setState({ status: "loading" });
@@ -987,7 +1542,7 @@ function useBundleOffer(url) {
   const currency = state.status === "live" || state.status === "draft" || state.status === "gone" ? state.currency : null;
   const isRuleOffer = offer !== null && offer.kind === "rule";
   const ruleOffer = isRuleOffer ? offer : null;
-  const setSel = useCallback4(
+  const setSel = useCallback5(
     (nextSel) => {
       if (!ruleOffer) return;
       const capped = nextSel.length > ruleOffer.max ? [...owned.filter((id) => nextSel.includes(id)), ...nextSel.filter((id) => !owned.includes(id))].slice(
@@ -998,7 +1553,7 @@ function useBundleOffer(url) {
     },
     [ruleOffer, owned]
   );
-  const toggle = useCallback4(
+  const toggle = useCallback5(
     (id) => {
       if (!ruleOffer) return;
       if (owned.includes(id)) return;
@@ -1019,10 +1574,10 @@ function useBundleOffer(url) {
     () => derivePresetState({ presets, preset, sel, owned }),
     [presets, preset, sel, owned]
   );
-  const setPreset = useCallback4((id) => {
+  const setPreset = useCallback5((id) => {
     setPresetState(id);
   }, []);
-  const takePreset = useCallback4(
+  const takePreset = useCallback5(
     (id) => {
       const p = presets.find((candidate) => candidate.id === id);
       if (!p) return;
@@ -1031,12 +1586,12 @@ function useBundleOffer(url) {
     },
     [presets, owned]
   );
-  const buildOwn = useCallback4(() => {
+  const buildOwn = useCallback5(() => {
     if (!derived.act) return;
     setPresetState(null);
     if (!derived.mine) setSelState([]);
   }, [derived.act, derived.mine]);
-  const undoChanges = useCallback4(() => {
+  const undoChanges = useCallback5(() => {
     if (!derived.mine) return;
     setSelState(derived.pSel);
   }, [derived.mine, derived.pSel]);
@@ -1064,12 +1619,16 @@ function useBundleOffer(url) {
 }
 export {
   CartProvider,
+  buildPrerequisitesBody,
+  couponsAfterBundleEdit,
+  couponsExcludedForEditedBundle,
   derivePresetState,
   fixedQuote,
   next,
   presetOwned,
   presetSelection,
   quote,
+  quoteEditedBundle,
   quoteOne,
   quotePreset,
   resolveCheckoutSelection,
@@ -1079,6 +1638,7 @@ export {
   useBundleOffer,
   useCart,
   useCartBundlePrice,
+  useCartEditedBundlePrice,
   useCartPrerequisites,
   useCartProducts,
   useCartSuggestions

@@ -202,7 +202,9 @@ var KNOWN = /* @__PURE__ */ new Set([
   "installments_unavailable",
   "shipping_address_required",
   "bundle_price_changed",
-  "bundle_item_unsupported"
+  "bundle_item_unsupported",
+  "bundle_edit_unavailable",
+  "bundle_selection_invalid"
 ]);
 var CHECKOUT_ERROR_KEYS = [...KNOWN, "rate_limited", "network"];
 var BRAND = /* @__PURE__ */ Symbol.for("upgradeshop.checkout.error");
@@ -211,7 +213,7 @@ function isCheckoutError(e) {
 }
 var _a, _b;
 var CheckoutError = class extends (_b = Error, _a = BRAND, _b) {
-  constructor(key, status, items, coupon, totalMinor) {
+  constructor(key, status, items, coupon, totalMinor, bundle) {
     super(key);
     this[_a] = true;
     if (items) this.items = items;
@@ -219,6 +221,9 @@ var CheckoutError = class extends (_b = Error, _a = BRAND, _b) {
     if (coupon?.conflictsWith !== void 0) this.conflictsWith = coupon.conflictsWith;
     if (coupon?.coupons !== void 0) this.coupons = coupon.coupons;
     if (totalMinor !== void 0) this.totalMinor = totalMinor;
+    if (bundle?.wholeTotalMinor !== void 0) this.wholeTotalMinor = bundle.wholeTotalMinor;
+    if (bundle?.reason !== void 0) this.reason = bundle.reason;
+    if (bundle?.ids !== void 0) this.ids = bundle.ids;
     this.name = "CheckoutError";
     this.key = key;
     this.status = status;

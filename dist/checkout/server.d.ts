@@ -42,6 +42,10 @@ type CheckoutErrorKey = 'generic' | 'invalid_request' | 'order_not_found' | 'mod
  | 'bundle_price_changed'
 /** A product in the composed bundle selection cannot be sold in a bundle. */
  | 'bundle_item_unsupported'
+/** HTTP 409 (v1.15.0): a `storeBundles` entry with `bundleSlug` removes something from a bundle that can no longer be changed (the error carries `wholeTotalMinor`). Offer the whole bundle or taking it out; never switch silently. */
+ | 'bundle_edit_unavailable'
+/** HTTP 400 (v1.15.0): the buyer's change is not one the bundle offers (the error carries `reason` and `ids` only when the dashboard sends them; the cart door's closed body sends neither). */
+ | 'bundle_selection_invalid'
 /** HTTP 429 from the door. */
  | 'rate_limited'
 /** The request never got an answer (offline, DNS, CORS). */
@@ -100,6 +104,14 @@ interface StoreBundleCheckoutEntry {
     }>;
     /** The total the cart showed for this selection, in minor units (`useCartBundlePrice`'s `totalMinor`). */
     expectedTotalMinor: number;
+    /**
+     * Editable bundles (v1.15.0): the bundle product's slug. With it, `items` holds the items the buyer KEEPS (each at the quantity
+     * the bundle holds) and the server prices the change with the same function as the edited-bundle price route. Absent: the
+     * selection is a rule selection, exactly as before.
+     */
+    bundleSlug?: string;
+    /** With `bundleSlug` only: product slugs of the bundle's priced extras the buyer added. Left out when there are none. */
+    extras?: string[];
 }
 /** Fields both doors take. Every site value is a parameter: nothing here has a default. */
 interface StartCheckoutShared {
@@ -329,6 +341,12 @@ interface CheckoutCouponRefusal {
         discount: number;
     }>;
 }
+/** Facts of an editable-bundle refusal (v1.15.0). Numbers and codes only, never the server's sentence. */
+interface CheckoutBundleRefusal {
+    wholeTotalMinor?: number;
+    reason?: string;
+    ids?: string[];
+}
 declare class CheckoutError extends Error {
     readonly [BRAND] = true;
     readonly key: CheckoutErrorKey;
@@ -346,7 +364,13 @@ declare class CheckoutError extends Error {
     }>;
     /** `bundle_price_changed` only: the selection's current server total, in minor units, so the site can re-show the price. */
     readonly totalMinor?: number;
-    constructor(key: CheckoutErrorKey, status: number, items?: string[], coupon?: CheckoutCouponRefusal, totalMinor?: number);
+    /** `bundle_edit_unavailable` only: what the whole bundle with the chosen extras costs, in minor units. */
+    readonly wholeTotalMinor?: number;
+    /** `bundle_selection_invalid` only, and only when the dashboard sends it: the server's reason code. */
+    readonly reason?: string;
+    /** `bundle_selection_invalid` only, and only when the dashboard sends it: the products the reason names. */
+    readonly ids?: string[];
+    constructor(key: CheckoutErrorKey, status: number, items?: string[], coupon?: CheckoutCouponRefusal, totalMinor?: number, bundle?: CheckoutBundleRefusal);
 }
 /** Maps an error body `{ code }` and the HTTP status to a stable key. Unknown codes are `generic`. */
 declare function checkoutErrorKey(status: number, code: unknown): CheckoutErrorKey;
