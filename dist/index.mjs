@@ -670,6 +670,7 @@ function useCartSuggestions(domain) {
 // src/use-cart-prerequisites.ts
 import { useCallback as useCallback3, useContext as useContext4, useEffect as useEffect4, useRef, useState as useState4 } from "react";
 var prerequisiteCache = /* @__PURE__ */ new Map();
+var refusedProofs = /* @__PURE__ */ new Set();
 var CACHE_TTL_MS3 = 6e4;
 var EMPTY_RESULT = { missing: [], dependencies: [], requiresMissing: [], requiresDependencies: [] };
 function buildPrerequisitesBody(input) {
@@ -682,6 +683,10 @@ function buildPrerequisitesBody(input) {
   };
 }
 async function fetchPrerequisites(apiBaseUrl, domain, productSlugs, bundles, buyerEmail, options = {}) {
+  const proofKey = `${apiBaseUrl}::${domain}::${options.endpoint ?? ""}::${options.contactId ?? ""}`;
+  if (options.contactId && refusedProofs.has(proofKey)) {
+    options = { endpoint: options.endpoint };
+  }
   const slugParam = productSlugs.join(",");
   const cacheKey = `${apiBaseUrl}::${domain}::${slugParam}::${buyerEmail ?? ""}::${JSON.stringify(bundles)}::${options.contactId ?? ""}::${options.endpoint ?? ""}`;
   const cached = prerequisiteCache.get(cacheKey);
@@ -699,6 +704,7 @@ async function fetchPrerequisites(apiBaseUrl, domain, productSlugs, bundles, buy
   }).then(async (res) => {
     if (!res.ok) {
       if ((res.status === 401 || res.status === 403) && options.contactId) {
+        refusedProofs.add(proofKey);
         return { retried: await fetchPrerequisites(apiBaseUrl, domain, productSlugs, bundles, buyerEmail, { endpoint: options.endpoint }) };
       }
       throw new Error(`Cart prerequisites API ${res.status}`);
