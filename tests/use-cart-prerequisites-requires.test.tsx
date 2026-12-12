@@ -96,9 +96,11 @@ describe('request bodies', () => {
     const { result } = renderHook(harness('rq-403.test', { contactId: 'c-1', endpoint: '/api/site/prerequisites' }), { wrapper: wrapper('rq-403') });
     act(() => { result.current.cart.addItem('product-a', 1); });
     await waitFor(() => expect(result.current.cart.items.some((i) => i.slug === 'hard-parent')).toBe(true));
-    expect(bodiesSent()).toHaveLength(2);
-    expect(JSON.parse(bodiesSent()[0]).contactId).toBe('c-1');
-    expect(JSON.parse(bodiesSent()[1])).not.toHaveProperty('contactId');
+    // One request with the proof, refused; every later one (the retry, and the re-ask after the hard parent was added) goes without it.
+    const bodies = bodiesSent().map((b) => JSON.parse(b));
+    expect(bodies.length).toBeGreaterThanOrEqual(2);
+    expect(bodies[0].contactId).toBe('c-1');
+    expect(bodies.filter((b) => 'contactId' in b)).toHaveLength(1);
     expect(result.current.prereq.error).toBeNull();
     expect(result.current.cart.items.find((i) => i.slug === 'hard-parent')?.quantity).toBe(1);
   });

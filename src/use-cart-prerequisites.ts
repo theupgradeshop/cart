@@ -69,6 +69,8 @@ interface CacheEntry {
  * separate fetches/caches.
  */
 const prerequisiteCache = new Map<string, CacheEntry>();
+/** Proofs a site route refused (401/403), by base, domain, endpoint and contact id: later requests in this page go without the id. */
+const refusedProofs = new Set<string>();
 const CACHE_TTL_MS = 60_000;
 
 const EMPTY_RESULT: PrerequisitesResult = { missing: [], dependencies: [], requiresMissing: [], requiresDependencies: [] };
@@ -109,6 +111,11 @@ async function fetchPrerequisites(
   buyerEmail?: string,
   options: UseCartPrerequisitesOptions = {}
 ): Promise<PrerequisitesResult> {
+  const proofKey = `${apiBaseUrl}::${domain}::${options.endpoint ?? ''}::${options.contactId ?? ''}`;
+  if (options.contactId && refusedProofs.has(proofKey)) {
+    // A refused proof is not sent again: the cart changing (for example a required product being added) must not re-ask with it.
+    options = { endpoint: options.endpoint };
+  }
   const slugParam = productSlugs.join(',');
   const cacheKey = `${apiBaseUrl}::${domain}::${slugParam}::${buyerEmail ?? ''}::${JSON.stringify(bundles)}::${options.contactId ?? ''}::${options.endpoint ?? ''}`;
   const cached = prerequisiteCache.get(cacheKey);
@@ -133,6 +140,7 @@ async function fetchPrerequisites(
         // The site route refused the proof (401/403): the buyer's own cart is still answerable without it, so ask once more
         // without the contact id. Otherwise a refused key would empty the hard `missing` list too.
         if ((res.status === 401 || res.status === 403) && options.contactId) {
+          refusedProofs.add(proofKey);
           return { retried: await fetchPrerequisites(apiBaseUrl, domain, productSlugs, bundles, buyerEmail, { endpoint: options.endpoint }) };
         }
         throw new Error(`Cart prerequisites API ${res.status}`);
