@@ -746,7 +746,7 @@ answers visitors with a 503 coming-soon page. It is a presentation and search si
 
 Two entries (the server one must stay free of React and `'use client'`, a middleware imports it):
 
-- `@upgradeshop/cart/site-gate` (server, `next` is a peer): `siteGate(req, { domain, platformUrl, extraSkip?, fetchImpl? })`
+- `@upgradeshop/cart/site-gate` (server, `next` is a peer): `siteGate(req, { domain, platformUrl, extraSkip?, fetchImpl?, rewriteRequestHeaders?, deployedHidden? })`
   -> `Promise<Response | null>`; `thankYouSkip(path | paths[], enabledLanguages)`; `isSiteGateSkipped(pathname)`;
   types `SiteGateOptions`, `SiteGateAnswer`, `SiteGateView`, `SiteGateVariant`.
   (`__resetSiteGateForTests`, `__siteGateCacheSizes` are test helpers.)
@@ -762,8 +762,8 @@ const gated = await siteGate(req, {
 if (gated) return gated;
 ```
 
-`null` means "not gated, carry on" (mode off, a skipped path, a cold start with the dashboard down, or any error
-inside: the body is wrapped). The handler therefore must be `async`.
+`null` means "not gated, carry on" (mode off, a skipped path, no answer known yet on a site that was not deployed hidden,
+or any error inside such a site: the body is wrapped). The handler therefore must be `async`.
 
 **Skipped, at segment boundaries only** (`/api` and `/api/x` yes, `/api-docs` no): `/api`, `/_next`, `/preview`,
 `/brand-icon`, `/d`, `/l`, `/robots.txt`, `/sitemap.xml`, any path whose LAST segment has a file extension
@@ -777,14 +777,34 @@ and anything below it; `<path>-x` is gated.
 **Dashboard call:** `GET {platformUrl}/api/public/site-gate?domain=<domain>` with optional `x-tus-site-pass` /
 `x-tus-site-preview` headers, built from scratch (the incoming request's headers are never copied). Contract
 `{ on, view: 'visitor'|'team'|'preview', variant: 'centered'|'split'|'banner', businessName }`; `{ on: false }` is enough
-when off. Anything else (non-2xx, 429, timeout of 1 s, bad shape) = unreachable.
+when off (an older dashboard sends no `known` key: a plain `{ on: false }` is a known "off"). **No answer** (never written to the
+cache, never overwrites the last known answer, next attempt after the 5 s backoff) is any of three kinds: (1) unreachable:
+non-2xx, 429, 503, timeout of 1 s, network error; (2) a bad shape or malformed body; (3) `{ on: false, known: false }`, the
+dashboard answering that no account has this address. A 2xx with a valid body that does not carry `known: false` is a
+**known** answer.
 
 **Cache:** one 5 s TTL keyed `(domain, sha256(token)|"")`. Tokenless answers: after the TTL the refresh is awaited (1 s timeout), so a change takes effect within 5 s; backoff,
 in-flight dedupe, last-known kept through any outage (held outside the LRU so a flood of tokens cannot evict it).
 Token answers: valid for one TTL only, bounded LRU (64), negative answers cached. Only a 2xx with a valid body writes.
-Unreachable -> tokenless: last-known, else open (one `console.error`, then at most one per 5 min); token-bearing: the
-visitor view, or open when the last tokenless answer was off. Tokens are shape-checked (base64url, max 1024 chars)
-before any forward, and token-bearing forwards are capped per process (5 burst, 5 per second); overflow = visitor view.
+With a known last answer (on or off) a tokenless request is served from it through any outage, however long. Tokens are shape-checked (base64url, max 1024 chars)
+before any forward, and token-bearing forwards are capped per process (5 burst, 5 per second); overflow = no answer of its own.
+
+**Cold start (no known answer at all), `deployedHidden`:** `siteGate(..., { deployedHidden: true })` is the site's own env
+setting (only exactly `true` counts; the package reads no env, saves no file, and stays edge-safe: memory only). Until the
+dashboard has given a known answer, a site that is not deployed hidden is served OPEN and a site deployed hidden shows the
+coming-soon view (503, `Retry-After`, `no-store`, variant `centered`, empty business name, the `rewriteRequestHeaders` hook
+applied). This holds for every request, with or without cookies or a `?tus_preview=` link. A token-bearing request with no answer of
+its own (outage, 429, unknown address, over the per-process cap) first takes the TOKENLESS answer for the domain (fetched through the
+same 5 s clock and shared in-flight call when not known yet): known on = visitor view, known off = open, still none = the rule above.
+So junk tokens over the cap never open a hidden site whose mode the dashboard can still tell, and a live site never shows coming soon
+because of an outage. The token cookies are kept. Worst case 2 s (the token call and the tokenless call may each wait the 1 s
+timeout), once per 5 s backoff window. Errors inside and a missing `domain` / `platformUrl` give open on a site not deployed hidden;
+on a hidden one they count as no answer (the last known answer decides, else coming soon). The skip list and `extraSkip` always come
+first (a thank-you page stays reachable; a throwing `extraSkip` on a hidden site counts as "not skipped"). A direct request of
+`/site-coming-soon` keeps its rule: plain 404 when the site is open, the visitor rewrite when coming soon is shown. The failure
+log line says which: "serving the last-known answer", "no answer known yet, the site is served OPEN", "no answer known yet, the
+site was deployed hidden: coming soon is shown", and for an unknown address "the dashboard answered, but no account has the address
+<domain>" (same rate limit: one, then at most one per 5 min; a token is never logged).
 
 **Responses**
 
@@ -796,7 +816,7 @@ before any forward, and token-bearing forwards are capped per process (5 burst, 
 | `?tus_view=visitor` | visitor view for a team member (narrows only; the token is not forwarded) |
 | mode off | `null` |
 
-A cookie is deleted only on a definitive 2xx "invalid" answer, never on a timeout, 429, 5xx, bad body or the
+A cookie is deleted only on a definitive 2xx "invalid" answer, never on a timeout, 429, 5xx, bad body, unknown address or the
 last-known fallback. Incoming `x-tus-site-*` and `x-tus-uc-*` request headers are stripped on every response the
 gate builds (the `null` path cannot rewrite the request).
 

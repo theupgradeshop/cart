@@ -1,8 +1,10 @@
 // Under-construction gate (`@upgradeshop/cart/site-gate`, v1.7.4; spec websites-o-p D5, council 2026-10-31).
 // Server-safe entry: NO 'use client', no React. Runs first in a site's middleware/proxy.
 //
-// siteGate(req, opts) -> Response | null.  null = "not gated, carry on" (mode off, skipped path, dashboard
-// unreachable on a cold start, or ANY error inside: the whole body is wrapped, a bug here never takes a site down).
+// siteGate(req, opts) -> Response | null.  null = "not gated, carry on" (mode off, skipped path, no answer known yet
+// on a site that was not deployed hidden, or ANY error inside such a site: the whole body is wrapped, a bug here never
+// takes a site down). A site deployed hidden (`deployedHidden: true`) gets the coming-soon view instead of null whenever
+// no answer is known yet, so a cold start with the dashboard down never opens it. Memory only, nothing is saved.
 //
 // UC mode is a presentation/search signal over already-public content, NOT access control.
 import { NextResponse, type NextRequest } from 'next/server.js';
@@ -33,6 +35,13 @@ export interface SiteGateOptions {
    * never override `x-tus-uc-variant` / `x-tus-uc-business-name`. A throw is ignored (no extra headers).
    */
   rewriteRequestHeaders?: (req: NextRequest) => Record<string, string>;
+  /**
+   * The site was deployed hidden (its own env setting; only exactly `true` counts, the package reads no env).
+   * Until the dashboard has given a KNOWN answer, such a site shows coming soon instead of opening: on a cold start
+   * with the dashboard down or not knowing the address, and when an error or a missing setting stops the gate.
+   * A known last answer always decides first. Without it (the default) a cold start opens the site.
+   */
+  deployedHidden?: boolean;
 }
 
 export interface SiteGateAnswer {
@@ -177,13 +186,16 @@ function parseAnswer(data: unknown): SiteGateAnswer | null {
   };
 }
 
-/** One dashboard call. Headers are built from scratch; req.headers is never copied. null = unreachable. */
+/** The dashboard answered 2xx but says no account has this address (`known: false`): NO answer, like an outage. */
+const UNKNOWN = 'unknown' as const;
+
+/** One dashboard call. Headers are built from scratch; req.headers is never copied. null = no answer, UNKNOWN = unknown address. */
 async function fetchAnswer(
   domain: string,
   platformUrl: string,
   tokens: Tokens,
   fetchImpl: typeof fetch,
-): Promise<SiteGateAnswer | null> {
+): Promise<SiteGateAnswer | null | typeof UNKNOWN> {
   const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<null>((resolve) => {
@@ -199,7 +211,9 @@ async function fetchAnswer(
     const url = `${platformUrl.replace(/\/+$/, '')}/api/public/site-gate?domain=${encodeURIComponent(domain)}`;
     const res = await fetchImpl(url, { method: 'GET', headers, signal: controller.signal, cache: 'no-store', redirect: 'manual' });
     if (!res.ok) return null; // 3xx (manual), 404, 429, 5xx: unreachable
-    return parseAnswer(await res.json());
+    const data: unknown = await res.json();
+    if (data && typeof data === 'object' && (data as Record<string, unknown>).known === false) return UNKNOWN;
+    return parseAnswer(data); // an older dashboard sends no `known` key: a plain { on: false } is a known "off"
   })().catch(() => null);
   try {
     return await Promise.race([work, timeout]);
@@ -248,10 +262,12 @@ function refresh(
   fetchImpl: typeof fetch,
   logFailures: boolean,
   dropOnFailure = false,
+  hidden = false,
 ): Promise<SiteGateAnswer | null> {
   if (!entry.inflight) {
     entry.inflight = (async () => {
-      const answer = await fetchAnswer(domain, platformUrl, tokens, fetchImpl);
+      const result = await fetchAnswer(domain, platformUrl, tokens, fetchImpl);
+      const answer = result === UNKNOWN ? null : result;
       const now = Date.now();
       if (answer) {
         entry.answer = answer; // only a 2xx with a valid body writes the cache
@@ -262,8 +278,14 @@ function refresh(
         if (logFailures && (entry.lastOk || now - entry.lastFailureLogAt >= FAILURE_LOG_INTERVAL_MS)) {
           entry.lastFailureLogAt = now;
           console.error(
-            `[site-gate] dashboard unreachable for ${domain} - ` +
-              (entry.answer ? 'serving the last-known answer' : 'no answer known yet, the site is served OPEN'),
+            (result === UNKNOWN
+              ? `[site-gate] the dashboard answered, but no account has the address ${domain} - `
+              : `[site-gate] dashboard unreachable for ${domain} - `) +
+              (entry.answer
+                ? 'serving the last-known answer'
+                : hidden
+                  ? 'no answer known yet, the site was deployed hidden: coming soon is shown'
+                  : 'no answer known yet, the site is served OPEN'),
           );
         }
         entry.lastOk = false;
@@ -278,8 +300,13 @@ function refresh(
   return entry.inflight;
 }
 
-/** Tokenless: refresh awaited once the TTL is up (backoff after a failure), last-known kept through any outage. null = never known. */
-async function getTokenless(domain: string, platformUrl: string, fetchImpl: typeof fetch): Promise<SiteGateAnswer | null> {
+/** Tokenless: refresh awaited once the TTL is up (backoff after a failure), last-known kept through any outage. null = no known answer yet. */
+async function getTokenless(
+  domain: string,
+  platformUrl: string,
+  fetchImpl: typeof fetch,
+  hidden: boolean,
+): Promise<SiteGateAnswer | null> {
   let e = tokenless.get(domain);
   if (!e) {
     e = newEntry();
@@ -289,7 +316,7 @@ async function getTokenless(domain: string, platformUrl: string, fetchImpl: type
   const stale = now - e.at >= (e.lastOk ? TTL_MS : BACKOFF_MS);
   if (!stale) return e.answer; // fresh, or backing off after a failure: last-known without waiting
   // Older than the TTL: wait for the refresh (1 s timeout, in-flight shared), never serve the old answer first.
-  await refresh(e, domain, platformUrl, {}, fetchImpl, true);
+  await refresh(e, domain, platformUrl, {}, fetchImpl, true, false, hidden);
   return e.answer; // on failure this is the last-known answer (null on a cold start)
 }
 
@@ -440,13 +467,18 @@ function isComingSoonRequest(req: NextRequest): boolean {
 }
 
 async function gateInner(req: NextRequest, opts: SiteGateOptions): Promise<Response | null> {
+  const hidden = opts.deployedHidden === true;
   try {
     const { domain, platformUrl } = opts;
     const hook = opts.rewriteRequestHeaders;
-    if (!domain || !platformUrl) return null;
     const pathname = req.nextUrl.pathname;
     if (isSiteGateSkipped(pathname)) return null;
-    if (opts.extraSkip && opts.extraSkip(pathname)) return null;
+    try {
+      if (opts.extraSkip && opts.extraSkip(pathname)) return null;
+    } catch {
+      if (!hidden) return null; // a throwing extraSkip on a hidden site counts as "not skipped"
+    }
+    if (!domain || !platformUrl) return hidden ? fallbackView(req, opts) : null;
     const fetchImpl = opts.fetchImpl ?? ((...a: Parameters<typeof fetch>) => fetch(...a));
 
     const forceVisitor = req.nextUrl.searchParams.get(VIEW_PARAM) === 'visitor';
@@ -470,7 +502,7 @@ async function gateInner(req: NextRequest, opts: SiteGateOptions): Promise<Respo
           return res;
         }
         if (answer) return visitorResponse(req, answer, [], hook); // invalid/turned-off link: visitor view, no cookie
-        return unreachable(req, domain, hook);
+        return await noTokenAnswer(req, domain, platformUrl, fetchImpl, hidden, pathname, hook);
       }
       // malformed value: nothing is forwarded; fall through as an ordinary request
     }
@@ -484,15 +516,15 @@ async function gateInner(req: NextRequest, opts: SiteGateOptions): Promise<Respo
     const hasTokens = Boolean(tokens.pass || tokens.preview);
 
     if (!hasTokens) {
-      const answer = await getTokenless(domain, platformUrl, fetchImpl);
-      if (!answer) return null; // cold start with the dashboard down: open
+      const answer = await getTokenless(domain, platformUrl, fetchImpl, hidden);
+      if (!answer) return noAnswerView(req, hidden, hook); // no known answer yet: open, or coming soon when deployed hidden
       if (!answer.on) return offResponse(req, pathname);
       return visitorResponse(req, answer, [], hook);
     }
 
     const key = await sha256Hex(`${domain}\n${tokens.pass ?? ''}\n${tokens.preview ?? ''}`);
     const answer = await getTokened(key, domain, platformUrl, tokens, fetchImpl);
-    if (!answer) return unreachable(req, domain, hook);
+    if (!answer) return await noTokenAnswer(req, domain, platformUrl, fetchImpl, hidden, pathname, hook);
     if (!answer.on) return offResponse(req, pathname);
     if (answer.view === 'visitor') {
       // A definitive 2xx "invalid" answer: the only time a cookie is deleted.
@@ -503,16 +535,55 @@ async function gateInner(req: NextRequest, opts: SiteGateOptions): Promise<Respo
     }
     return insideResponse(req, answer.view, domain);
   } catch {
-    return null;
+    // Any error: open, except a site deployed hidden (the last known answer decides, else coming soon).
+    return hidden ? fallbackView(req, opts) : null;
   }
 }
 
+/** No known answer at all: open (null), or the coming-soon visitor view when the site was deployed hidden. */
+function noAnswerView(req: NextRequest, hidden: boolean, hook?: SiteGateOptions['rewriteRequestHeaders']): Response | null {
+  return hidden ? visitorResponse(req, { variant: 'centered', businessName: '' }, [], hook) : null;
+}
+
 /**
- * The dashboard could not give a token-bearing request an answer (down, slow, 429, malformed, over the cap).
- * Visitor view, unless the last TOKENLESS answer on record was "off" (then open). The cookie is kept.
+ * A token-bearing request got no answer of its own (down, slow, 429, malformed, unknown address, over the cap). It takes
+ * the TOKENLESS answer for the domain instead (fetched through getTokenless when not known yet): known on = visitor
+ * view, known off = open, still none = noAnswerView. The cookie is kept. Time: the token call and then this tokenless
+ * call may each wait up to the 1 s timeout, so 2 s is the worst case, and only once per 5 s backoff window.
  */
-function unreachable(req: NextRequest, domain: string, hook?: SiteGateOptions['rewriteRequestHeaders']): Response | null {
-  const last = tokenless.get(domain)?.answer ?? null;
-  if (last && !last.on) return null;
-  return visitorResponse(req, last ?? { variant: 'centered', businessName: '' }, [], hook);
+async function noTokenAnswer(
+  req: NextRequest,
+  domain: string,
+  platformUrl: string,
+  fetchImpl: typeof fetch,
+  hidden: boolean,
+  pathname: string,
+  hook?: SiteGateOptions['rewriteRequestHeaders'],
+): Promise<Response | null> {
+  const last = await getTokenless(domain, platformUrl, fetchImpl, hidden);
+  if (!last) return noAnswerView(req, hidden, hook);
+  if (!last.on) return offResponse(req, pathname);
+  return visitorResponse(req, last, [], hook);
+}
+
+/**
+ * Hidden site only, when the gate cannot run (an error, a missing domain or platformUrl): the skip list and `extraSkip`
+ * still come first (a throwing `extraSkip` counts as "not skipped"), then the last known tokenless answer decides when
+ * there is one (off = open), else coming soon. Never throws; null if even this fails.
+ */
+function fallbackView(req: NextRequest, opts: SiteGateOptions): Response | null {
+  try {
+    const pathname = req.nextUrl.pathname;
+    if (isSiteGateSkipped(pathname)) return null;
+    try {
+      if (opts.extraSkip && opts.extraSkip(pathname)) return null;
+    } catch {
+      // not skipped
+    }
+    const last = (typeof opts.domain === 'string' ? tokenless.get(opts.domain)?.answer : null) ?? null;
+    if (last && !last.on) return offResponse(req, pathname);
+    return visitorResponse(req, last ?? { variant: 'centered', businessName: '' }, [], opts.rewriteRequestHeaders);
+  } catch {
+    return null;
+  }
 }

@@ -247,18 +247,19 @@ describe('cookie deletion', () => {
     ['garbage body', () => new Response('<html>', { status: 200 })],
     ['wrong shape', () => json({ on: true, view: 'wizard', variant: 'split', businessName: 'x' })],
     ['network error', () => { throw new Error('ECONNREFUSED'); }],
-  ])('dashboard %s = unreachable: visitor view, cookie kept', async (_n, fn) => {
+  ])('dashboard %s = no answer: (site deployed hidden) visitor view, cookie kept', async (_n, fn) => {
     const f = dashboard(fn as () => Response);
-    const res = (await gate(req('/', { cookies: { '__Host-tus_site_pass': PASS } }), f))!;
+    const res = (await gate(req('/', { cookies: { '__Host-tus_site_pass': PASS } }), f, { deployedHidden: true }))!;
     expect(res.status).toBe(503);
     expect(res.headers.get('set-cookie') ?? '').not.toContain('__Host-tus_site_pass');
   });
 
-  it('a timeout (1 s) is unreachable and keeps the cookie', async () => {
+  it('a timeout (1 s each, 2 s worst case) is no answer and keeps the cookie', async () => {
     const f = vi.fn((_u: unknown, init?: RequestInit) => new Promise<Response>((_res, rej) => init?.signal?.addEventListener('abort', () => rej(new Error('abort')))));
-    const p = gate(req('/', { cookies: { '__Host-tus_site_pass': PASS } }), f as never);
+    const p = gate(req('/', { cookies: { '__Host-tus_site_pass': PASS } }), f as never, { deployedHidden: true });
     await vi.waitFor(() => expect(f).toHaveBeenCalled()); // the token is hashed (real async crypto) before the call
-    await vi.advanceTimersByTimeAsync(1000);
+    await vi.advanceTimersByTimeAsync(1000); // the token call times out, then the tokenless call starts
+    await vi.advanceTimersByTimeAsync(1000); // and times out too: 2 s worst case
     const res = (await p)!;
     expect(res.status).toBe(503);
     expect(res.headers.get('set-cookie') ?? '').not.toContain('__Host-tus_site_pass');
@@ -308,9 +309,9 @@ describe('unreachable dashboard', () => {
     expect(await gate(req('/'), f)).toBeNull();
   });
 
-  it('a token request while unreachable gets the visitor view', async () => {
+  it('a token request while unreachable gets the visitor view on a site deployed hidden (cold start)', async () => {
     const f = dashboard(() => new Response('x', { status: 500 }));
-    const res = (await gate(req('/', { cookies: { '__Host-tus_site_pass': PASS } }), f))!;
+    const res = (await gate(req('/', { cookies: { '__Host-tus_site_pass': PASS } }), f, { deployedHidden: true }))!;
     expect(res.status).toBe(503);
   });
 
@@ -408,7 +409,7 @@ describe('token hygiene', () => {
   });
 
   it('per-process cap on token-bearing forwards; overflow = visitor view; tokenless unaffected', async () => {
-    const f = dashboard((h) => json(h.get('x-tus-site-pass') ? teamAns : OFF));
+    const f = dashboard((h) => json(h.get('x-tus-site-pass') ? teamAns : visitorAns()));
     const results: (number | null)[] = [];
     for (let i = 0; i < 20; i++) {
       const r = await gate(req('/', { cookies: { '__Host-tus_site_pass': `eyJ${i}.sig${i}` } }), f);
@@ -419,7 +420,7 @@ describe('token hygiene', () => {
     expect(results.filter((s) => s === 200).length).toBe(5);
     expect(results.filter((s) => s === 503).length).toBe(15);
     // a tokenless call still works (its own path, not the bucket)
-    expect(await gate(req('/'), f)).toBeNull();
+    expect((await gate(req('/'), f))!.status).toBe(503);
     // bucket refills
     await vi.advanceTimersByTimeAsync(1000);
     expect((await gate(req('/', { cookies: { '__Host-tus_site_pass': 'eyJnew.sig' } }), f))!.status).toBe(200);
@@ -449,14 +450,15 @@ describe('review round 1', () => {
     let up = true;
     const f = dashboard((h) => (up ? json(h.get('x-tus-site-pass') ? teamAns : visitorAns()) : new Response('x', { status: 503 })));
     const c = { '__Host-tus_site_pass': PASS };
-    expect((await gate(req('/', { cookies: c }), f))!.status).toBe(200);
+    const hid = { deployedHidden: true }; // no tokenless answer was ever known: only a hidden site shows the visitor view
+    expect((await gate(req('/', { cookies: c }), f, hid))!.status).toBe(200);
     up = false;
     await vi.advanceTimersByTimeAsync(5001);
-    const r2 = (await gate(req('/', { cookies: c }), f))!; // fails
+    const r2 = (await gate(req('/', { cookies: c }), f, hid))!; // fails
     expect(r2.status).toBe(503);
     expect(r2.headers.get('set-cookie') ?? '').not.toContain('__Host-tus_site_pass');
     await vi.advanceTimersByTimeAsync(1000); // still down, inside the backoff
-    const r3 = (await gate(req('/', { cookies: c }), f))!;
+    const r3 = (await gate(req('/', { cookies: c }), f, hid))!;
     expect(r3.status).toBe(503); // never 200 team view from the stale answer
     expect(r3.headers.get('set-cookie') ?? '').not.toContain('__Host-tus_site_pass');
   });
@@ -465,9 +467,9 @@ describe('review round 1', () => {
     let step = 0;
     const f = dashboard(() => (step++ === 0 ? json(visitorAns()) : new Response('x', { status: 500 })));
     const c = { '__Host-tus_site_pass': PASS };
-    await gate(req('/', { cookies: c }), f); // fresh 2xx invalid -> deletes
+    await gate(req('/', { cookies: c }), f, { deployedHidden: true }); // fresh 2xx invalid -> deletes
     await vi.advanceTimersByTimeAsync(5001);
-    const r = (await gate(req('/', { cookies: c }), f))!; // fails: must not delete
+    const r = (await gate(req('/', { cookies: c }), f, { deployedHidden: true }))!; // fails: must not delete
     expect(r.status).toBe(503);
     expect(r.headers.get('set-cookie') ?? '').not.toContain('__Host-tus_site_pass');
   });
@@ -661,7 +663,7 @@ describe('rewriteRequestHeaders hook + cleanGateRequestHeaders', () => {
 
   it('is applied also on the token-invalid and unreachable visitor paths', async () => {
     const f = dashboard(() => new Response('x', { status: 500 }));
-    const res = (await gate(req('/', { cookies: { '__Host-tus_site_pass': PASS } }), f, { rewriteRequestHeaders: () => ({ 'x-tus-language': 'en' }) }))!;
+    const res = (await gate(req('/', { cookies: { '__Host-tus_site_pass': PASS } }), f, { deployedHidden: true, rewriteRequestHeaders: () => ({ 'x-tus-language': 'en' }) }))!;
     expect(hdr(res, 'x-tus-language')).toBe('en');
   });
 
@@ -727,5 +729,269 @@ describe('v1.7.3', () => {
     __resetSiteGateForTests();
     const off = dashboard(() => json(OFF));
     for (const p of ['/he/site-coming-soonx', '/hex/site-coming-soon', '/he/a/site-coming-soon']) expect(await gate(req(p), off)).toBeNull();
+  });
+});
+
+describe('a site deployed hidden stays hidden until the dashboard has answered', () => {
+  const HID = { deployedHidden: true };
+  const down = () => new Response('x', { status: 503 });
+  const C = { '__Host-tus_site_pass': PASS };
+  const bodyName = (res: Response) => res.headers.get('x-middleware-request-x-tus-uc-business-name');
+  let err: ReturnType<typeof vi.spyOn>;
+  beforeEach(() => {
+    err = vi.spyOn(console, 'error').mockImplementation(() => {});
+  });
+
+  it('known on, then the dashboard goes down: coming soon stays, also after many TTLs', async () => {
+    let up = true;
+    const f = dashboard(() => (up ? json(visitorAns()) : down()));
+    expect((await gate(req('/'), f, HID))!.status).toBe(503);
+    up = false;
+    for (let i = 0; i < 12; i++) {
+      await vi.advanceTimersByTimeAsync(6000);
+      const r = (await gate(req('/'), f, HID))!;
+      expect(r.status).toBe(503);
+      expect(bodyName(r)).toBe(encodeURIComponent('Acme Café')); // the last known answer, not a blank one
+    }
+  });
+
+  it('a live site (known off) stays open through 503s, with and without cookies, with and without the option', async () => {
+    for (const extra of [{}, HID]) {
+      __resetSiteGateForTests();
+      let up = true;
+      const f = dashboard(() => (up ? json(OFF) : down()));
+      expect(await gate(req('/'), f, extra)).toBeNull();
+      up = false;
+      for (let i = 0; i < 6; i++) {
+        await vi.advanceTimersByTimeAsync(6000);
+        expect(await gate(req('/'), f, extra)).toBeNull();
+        expect(await gate(req('/', { cookies: C }), f, extra)).toBeNull();
+      }
+    }
+  });
+
+  it('fresh start, dashboard down: open without the option, coming soon with it (the visitor response)', async () => {
+    const f = dashboard(down);
+    expect(await gate(req('/'), f)).toBeNull();
+    __resetSiteGateForTests();
+    const res = (await gate(req('/'), f, HID))!;
+    expect(res.status).toBe(503);
+    expect(res.headers.get('Retry-After')).toBe('3600');
+    expect(res.headers.get('Cache-Control')).toBe('no-store');
+    expect(res.headers.get('x-middleware-rewrite')).toBe(`https://${DOMAIN}/site-coming-soon`);
+    expect(res.headers.get('x-middleware-request-x-tus-uc-variant')).toBe('centered');
+    expect(bodyName(res)).toBe('');
+  });
+
+  it('fresh start on a hidden site opens by itself at the first known "off" after the 5 s backoff, not before', async () => {
+    let up = false;
+    const f = dashboard(() => (up ? json(OFF) : down()));
+    expect((await gate(req('/'), f, HID))!.status).toBe(503);
+    up = true;
+    await vi.advanceTimersByTimeAsync(4900);
+    expect((await gate(req('/'), f, HID))!.status).toBe(503); // still inside the backoff: no new call
+    expect(f).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(200);
+    expect(await gate(req('/'), f, HID)).toBeNull();
+    expect(f).toHaveBeenCalledTimes(2);
+  });
+
+  it('{ on:false, known:false } on a fresh start is no answer: open without the option, coming soon with it, opens at a known off', async () => {
+    let body: Answer = { on: false, known: false };
+    const f = dashboard(() => json(body));
+    expect(await gate(req('/'), f)).toBeNull();
+    __resetSiteGateForTests();
+    expect((await gate(req('/'), f, HID))!.status).toBe(503);
+    body = OFF;
+    await vi.advanceTimersByTimeAsync(5001);
+    expect(await gate(req('/'), f, HID)).toBeNull();
+  });
+
+  it('known:false after a known "on" keeps coming soon; after a known "off" keeps open', async () => {
+    let body: Answer = visitorAns();
+    const f = dashboard(() => json(body));
+    expect((await gate(req('/'), f))!.status).toBe(503);
+    body = { on: false, known: false };
+    await vi.advanceTimersByTimeAsync(6000);
+    expect((await gate(req('/'), f))!.status).toBe(503);
+    await vi.advanceTimersByTimeAsync(10);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect((await gate(req('/'), f))!.status).toBe(503);
+
+    __resetSiteGateForTests();
+    body = OFF;
+    expect(await gate(req('/'), f)).toBeNull();
+    body = { on: false, known: false };
+    await vi.advanceTimersByTimeAsync(6000);
+    expect(await gate(req('/'), f, HID)).toBeNull();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(await gate(req('/'), f, HID)).toBeNull();
+  });
+
+  it('an older dashboard with no known key: a plain { on: false } is a known "off"', async () => {
+    const f = dashboard(() => json({ on: false }));
+    expect(await gate(req('/'), f, HID)).toBeNull();
+  });
+
+  it('a cookie holder on a cold live site is open (also over the unknown-address answer)', async () => {
+    const f = dashboard(() => down());
+    expect(await gate(req('/', { cookies: C }), f)).toBeNull();
+    __resetSiteGateForTests();
+    const g = dashboard(() => json({ on: false, known: false }));
+    expect(await gate(req('/', { cookies: C }), g)).toBeNull();
+  });
+
+  it('a cookie holder whose own answer failed takes the tokenless answer: known off = open, known on = visitor view', async () => {
+    const f = dashboard((h) => (h.get('x-tus-site-pass') ? down() : json(OFF)));
+    expect(await gate(req('/', { cookies: C }), f, HID)).toBeNull();
+    __resetSiteGateForTests();
+    const g = dashboard((h) => (h.get('x-tus-site-pass') ? down() : json(visitorAns())));
+    const res = (await gate(req('/', { cookies: C }), g, HID))!;
+    expect(res.status).toBe(503);
+    expect(res.headers.get('set-cookie') ?? '').not.toContain('__Host-tus_site_pass');
+    expect(g).toHaveBeenCalledTimes(2); // one token call, one tokenless call (shared afterwards)
+  });
+
+  it('a ?tus_preview= link on a cold live site is open; on a cold hidden site, coming soon', async () => {
+    const f = dashboard(() => down());
+    expect(await gate(req(`/about?tus_preview=${PREVIEW}`), f)).toBeNull();
+    __resetSiteGateForTests();
+    const res = (await gate(req(`/about?tus_preview=${PREVIEW}`), f, HID))!;
+    expect(res.status).toBe(503);
+    expect(res.headers.get('location')).toBeNull();
+  });
+
+  it('a token that fails and a cold tokenless fetch: at worst 2 s, and the tokenless call is not repeated inside the backoff', async () => {
+    const f = vi.fn((_u: unknown, init?: RequestInit) => new Promise<Response>((_r, rej) => init?.signal?.addEventListener('abort', () => rej(new Error('a')))));
+    const p = gate(req('/', { cookies: C }), f as never, HID);
+    await vi.waitFor(() => expect(f).toHaveBeenCalledTimes(1));
+    await vi.advanceTimersByTimeAsync(1000);
+    await vi.waitFor(() => expect(f).toHaveBeenCalledTimes(2));
+    await vi.advanceTimersByTimeAsync(1000);
+    expect((await p)!.status).toBe(503);
+    expect((await gate(req('/', { cookies: C }), f as never, HID))!.status).toBe(503); // backing off: no wait
+    expect(f).toHaveBeenCalledTimes(2);
+  });
+
+  it('over the token cap on a hidden site: coming soon, never open (junk tokens cannot open it)', async () => {
+    const f = dashboard((h) => json(h.get('x-tus-site-pass') ? teamAns : visitorAns()));
+    const out: (number | null)[] = [];
+    for (let i = 0; i < 20; i++) {
+      const r = await gate(req('/', { cookies: { '__Host-tus_site_pass': `eyJ${i}.sig${i}` } }), f, HID);
+      out.push(r ? r.status : null);
+    }
+    expect(out.filter((s) => s === null)).toHaveLength(0);
+    expect(out.filter((s) => s === 503)).toHaveLength(15);
+  });
+
+  it('over the token cap on a live site (tokenless known off): open', async () => {
+    const f = dashboard((h) => json(h.get('x-tus-site-pass') ? teamAns : OFF));
+    const out: (number | null)[] = [];
+    for (let i = 0; i < 20; i++) {
+      const r = await gate(req('/', { cookies: { '__Host-tus_site_pass': `eyJ${i}.sig${i}` } }), f, HID);
+      out.push(r ? r.status : null);
+    }
+    expect(out.filter((s) => s === null)).toHaveLength(15);
+  });
+
+  it('a thrown error: open without the option; with it the last known answer decides, else coming soon', async () => {
+    const throwing = (extra: Record<string, unknown> = {}) => ({
+      domain: DOMAIN,
+      get platformUrl(): string { throw new Error('boom'); },
+      ...extra,
+    });
+    const f = dashboard(() => json(visitorAns()));
+    expect(await siteGate(req('/'), throwing() as never)).toBeNull();
+    expect((await siteGate(req('/'), throwing({ deployedHidden: true }) as never))!.status).toBe(503); // cold: coming soon
+    const off = dashboard(() => json(OFF));
+    await gate(req('/'), off); // learns "off" for the domain
+    expect(await siteGate(req('/'), throwing({ deployedHidden: true }) as never)).toBeNull(); // known off decides
+    expect(await siteGate(req('/api/x'), throwing({ deployedHidden: true }) as never)).toBeNull(); // the skip list comes first
+    // a throwing extraSkip: not skipped on a hidden site, null on an open one
+    const extraSkip = () => { throw new Error('boom'); };
+    expect(await gate(req('/about'), f, { extraSkip })).toBeNull();
+    expect((await gate(req('/about'), f, { extraSkip, ...HID }))!.status).toBe(503);
+    // a request object that breaks inside: still never throws
+    expect(await gate({} as NextRequest, f, HID)).toBeNull();
+  });
+
+  it('a missing platformUrl or domain: null without the option; with it coming soon, or open when the last known answer was off', async () => {
+    const f = dashboard(() => json(OFF));
+    expect(await siteGate(req('/'), { domain: DOMAIN, platformUrl: '', fetchImpl: f as never })).toBeNull();
+    const cold = (await siteGate(req('/'), { domain: DOMAIN, platformUrl: '', deployedHidden: true, fetchImpl: f as never }))!;
+    expect(cold.status).toBe(503);
+    expect(f).not.toHaveBeenCalled();
+    await gate(req('/'), f); // learns "off" for the domain
+    expect(await siteGate(req('/'), { domain: DOMAIN, platformUrl: '', deployedHidden: true, fetchImpl: f as never })).toBeNull();
+  });
+
+  it('deployedHidden: "true" (a string) is not true', async () => {
+    const f = dashboard(down);
+    expect(await gate(req('/'), f, { deployedHidden: 'true' as unknown as boolean })).toBeNull();
+    expect(await gate(req('/'), f, { deployedHidden: 1 as unknown as boolean })).toBeNull();
+  });
+
+  it('/site-coming-soon (with and without a language prefix) on a cold start: 404 when open, the visitor rewrite when hidden', async () => {
+    const f = dashboard(down);
+    for (const p of ['/site-coming-soon', '/he/site-coming-soon']) {
+      __resetSiteGateForTests();
+      expect((await gate(req(p), f))!.status).toBe(404);
+      __resetSiteGateForTests();
+      const res = (await gate(req(p), f, HID))!;
+      expect(res.status).toBe(503);
+      expect(res.headers.get('x-middleware-rewrite')).toBe(`https://${DOMAIN}/site-coming-soon`);
+    }
+  });
+
+  it('extraSkip and the skip list still pass on a hidden cold start, without a dashboard call', async () => {
+    const f = dashboard(down);
+    const extraSkip = thankYouSkip('/thank-you', ['en']);
+    expect(await gate(req('/thank-you'), f, { ...HID, extraSkip })).toBeNull();
+    expect(await gate(req('/en/thank-you'), f, { ...HID, extraSkip })).toBeNull();
+    expect(await gate(req('/api/x'), f, HID)).toBeNull();
+    expect(await gate(req('/robots.txt'), f, HID)).toBeNull();
+    expect(f).not.toHaveBeenCalled();
+    expect((await gate(req('/about'), f, { ...HID, extraSkip }))!.status).toBe(503);
+  });
+
+  it('the hook is applied on the cold coming-soon view', async () => {
+    const f = dashboard(down);
+    const res = (await gate(req('/'), f, { ...HID, rewriteRequestHeaders: () => ({ 'x-tus-language': 'he' }) }))!;
+    expect(res.headers.get('x-middleware-request-x-tus-language')).toBe('he');
+  });
+
+  describe('failure log lines', () => {
+    it('last known answer: "serving the last-known answer"', async () => {
+      let up = true;
+      const f = dashboard(() => (up ? json(visitorAns()) : down()));
+      await gate(req('/'), f, HID);
+      up = false;
+      await vi.advanceTimersByTimeAsync(6000);
+      await gate(req('/'), f, HID);
+      expect(String(err.mock.calls[0][0])).toContain('serving the last-known answer');
+    });
+
+    it('no answer yet, not hidden: "served OPEN"', async () => {
+      await gate(req('/'), dashboard(down));
+      expect(String(err.mock.calls[0][0])).toContain('no answer known yet, the site is served OPEN');
+    });
+
+    it('no answer yet, hidden: "deployed hidden: coming soon is shown"', async () => {
+      await gate(req('/'), dashboard(down), HID);
+      expect(String(err.mock.calls[0][0])).toContain('no answer known yet, the site was deployed hidden: coming soon is shown');
+    });
+
+    it('an unknown address has its own words, at the same rate limit, and never a token', async () => {
+      const f = dashboard(() => json({ on: false, known: false }));
+      await gate(req('/', { cookies: C }), f, HID);
+      await gate(req('/'), f, HID);
+      await vi.advanceTimersByTimeAsync(6000);
+      await gate(req('/'), f, HID);
+      expect(err).toHaveBeenCalledTimes(1);
+      const line = String(err.mock.calls[0][0]);
+      expect(line).toContain(`the dashboard answered, but no account has the address ${DOMAIN}`);
+      expect(line).toContain('coming soon is shown');
+      expect(line).not.toContain(PASS);
+    });
   });
 });
