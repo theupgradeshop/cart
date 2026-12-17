@@ -18,6 +18,13 @@ interface SiteGateOptions {
      * never override `x-tus-uc-variant` / `x-tus-uc-business-name`. A throw is ignored (no extra headers).
      */
     rewriteRequestHeaders?: (req: NextRequest) => Record<string, string>;
+    /**
+     * The site was deployed hidden (its own env setting; only exactly `true` counts, the package reads no env).
+     * Until the dashboard has given a KNOWN answer, such a site shows coming soon instead of opening: on a cold start
+     * with the dashboard down or not knowing the address, and when an error or a missing setting stops the gate.
+     * A known last answer always decides first. Without it (the default) a cold start opens the site.
+     */
+    deployedHidden?: boolean;
 }
 interface SiteGateAnswer {
     on: boolean;

@@ -789,7 +789,7 @@ Token answers: valid for one TTL only, bounded LRU (64), negative answers cached
 With a known last answer (on or off) a tokenless request is served from it through any outage, however long. Tokens are shape-checked (base64url, max 1024 chars)
 before any forward, and token-bearing forwards are capped per process (5 burst, 5 per second); overflow = no answer of its own.
 
-**Cold start (no known answer at all), `deployedHidden`:** `siteGate(..., { deployedHidden: true })` is the site's own env
+**Cold start (no known answer at all), `deployedHidden` (v1.16.0):** `siteGate(..., { deployedHidden: true })` is the site's own env
 setting (only exactly `true` counts; the package reads no env, saves no file, and stays edge-safe: memory only). Until the
 dashboard has given a known answer, a site that is not deployed hidden is served OPEN and a site deployed hidden shows the
 coming-soon view (503, `Retry-After`, `no-store`, variant `centered`, empty business name, the `rewriteRequestHeaders` hook

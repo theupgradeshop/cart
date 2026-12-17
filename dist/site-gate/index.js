@@ -120,6 +120,7 @@ function parseAnswer(data) {
     bannerInk: d.bannerInk === "dark" ? "dark" : "light"
   };
 }
+var UNKNOWN = "unknown";
 async function fetchAnswer(domain, platformUrl, tokens, fetchImpl) {
   const controller = new AbortController();
   let timer;
@@ -136,7 +137,9 @@ async function fetchAnswer(domain, platformUrl, tokens, fetchImpl) {
     const url = `${platformUrl.replace(/\/+$/, "")}/api/public/site-gate?domain=${encodeURIComponent(domain)}`;
     const res = await fetchImpl(url, { method: "GET", headers, signal: controller.signal, cache: "no-store", redirect: "manual" });
     if (!res.ok) return null;
-    return parseAnswer(await res.json());
+    const data = await res.json();
+    if (data && typeof data === "object" && data.known === false) return UNKNOWN;
+    return parseAnswer(data);
   })().catch(() => null);
   try {
     return await Promise.race([work, timeout]);
@@ -168,21 +171,22 @@ function __resetSiteGateForTests() {
 function __siteGateCacheSizes() {
   return { tokened: tokened.size, tokenless: tokenless.size };
 }
-function refresh(entry, domain, platformUrl, tokens, fetchImpl, logFailures, dropOnFailure = false) {
+function refresh(entry, domain, platformUrl, tokens, fetchImpl, logFailures, dropOnFailure = false, hidden = false) {
   if (!entry.inflight) {
     entry.inflight = (async () => {
-      const answer = await fetchAnswer(domain, platformUrl, tokens, fetchImpl);
+      const result = await fetchAnswer(domain, platformUrl, tokens, fetchImpl);
+      const answer = result === UNKNOWN ? null : result;
       const now = Date.now();
       if (answer) {
         entry.answer = answer;
         entry.okAt = now;
-        if (!entry.lastOk && logFailures) console.info(`[site-gate] dashboard reachable again for ${domain}`);
+        if (!entry.lastOk && logFailures) console.info(`[site-gate] the dashboard answers again for ${domain}`);
         entry.lastOk = true;
       } else {
         if (logFailures && (entry.lastOk || now - entry.lastFailureLogAt >= FAILURE_LOG_INTERVAL_MS)) {
           entry.lastFailureLogAt = now;
           console.error(
-            `[site-gate] dashboard unreachable for ${domain} - ` + (entry.answer ? "serving the last-known answer" : "no answer known yet, the site is served OPEN")
+            (result === UNKNOWN ? `[site-gate] the dashboard answered, but no account has the address ${domain} - ` : `[site-gate] no usable answer from the dashboard for ${domain} - `) + (entry.answer ? "serving the last-known answer" : hidden ? "no answer known yet, the site was deployed hidden: coming soon is shown" : "no answer known yet, the site is served OPEN")
           );
         }
         entry.lastOk = false;
@@ -196,7 +200,7 @@ function refresh(entry, domain, platformUrl, tokens, fetchImpl, logFailures, dro
   }
   return entry.inflight;
 }
-async function getTokenless(domain, platformUrl, fetchImpl) {
+async function getTokenless(domain, platformUrl, fetchImpl, hidden) {
   let e = tokenless.get(domain);
   if (!e) {
     e = newEntry();
@@ -205,7 +209,7 @@ async function getTokenless(domain, platformUrl, fetchImpl) {
   const now = Date.now();
   const stale = now - e.at >= (e.lastOk ? TTL_MS : BACKOFF_MS);
   if (!stale) return e.answer;
-  await refresh(e, domain, platformUrl, {}, fetchImpl, true);
+  await refresh(e, domain, platformUrl, {}, fetchImpl, true, false, hidden);
   return e.answer;
 }
 async function getTokened(key, domain, platformUrl, tokens, fetchImpl) {
@@ -318,13 +322,18 @@ function isComingSoonRequest(req) {
   }
 }
 async function gateInner(req, opts) {
+  const hidden = opts.deployedHidden === true;
   try {
     const { domain, platformUrl } = opts;
     const hook = opts.rewriteRequestHeaders;
-    if (!domain || !platformUrl) return null;
     const pathname = req.nextUrl.pathname;
     if (isSiteGateSkipped(pathname)) return null;
-    if (opts.extraSkip && opts.extraSkip(pathname)) return null;
+    try {
+      if (opts.extraSkip && opts.extraSkip(pathname)) return null;
+    } catch {
+      if (!hidden) return null;
+    }
+    if (!domain || !platformUrl) return hidden ? fallbackView(req, opts) : null;
     const fetchImpl = opts.fetchImpl ?? ((...a) => fetch(...a));
     const forceVisitor = req.nextUrl.searchParams.get(VIEW_PARAM) === "visitor";
     const previewParamRaw = forceVisitor ? null : req.nextUrl.searchParams.get(PREVIEW_PARAM);
@@ -347,7 +356,7 @@ ${candidate}`), domain, platformUrl, tokens2, fetchImpl);
           return res;
         }
         if (answer2) return visitorResponse(req, answer2, [], hook);
-        return unreachable(req, domain, hook);
+        return await noTokenAnswer(req, domain, platformUrl, fetchImpl, hidden, pathname, hook);
       }
     }
     const tokens = {};
@@ -357,8 +366,8 @@ ${candidate}`), domain, platformUrl, tokens2, fetchImpl);
     }
     const hasTokens = Boolean(tokens.pass || tokens.preview);
     if (!hasTokens) {
-      const answer2 = await getTokenless(domain, platformUrl, fetchImpl);
-      if (!answer2) return null;
+      const answer2 = await getTokenless(domain, platformUrl, fetchImpl, hidden);
+      if (!answer2) return noAnswerView(req, hidden, hook);
       if (!answer2.on) return offResponse(req, pathname);
       return visitorResponse(req, answer2, [], hook);
     }
@@ -366,7 +375,7 @@ ${candidate}`), domain, platformUrl, tokens2, fetchImpl);
 ${tokens.pass ?? ""}
 ${tokens.preview ?? ""}`);
     const answer = await getTokened(key, domain, platformUrl, tokens, fetchImpl);
-    if (!answer) return unreachable(req, domain, hook);
+    if (!answer) return await noTokenAnswer(req, domain, platformUrl, fetchImpl, hidden, pathname, hook);
     if (!answer.on) return offResponse(req, pathname);
     if (answer.view === "visitor") {
       const del = [];
@@ -376,13 +385,40 @@ ${tokens.preview ?? ""}`);
     }
     return insideResponse(req, answer.view, domain);
   } catch {
-    return null;
+    return hidden ? fallbackView(req, opts) : null;
   }
 }
-function unreachable(req, domain, hook) {
-  const last = tokenless.get(domain)?.answer ?? null;
-  if (last && !last.on) return null;
-  return visitorResponse(req, last ?? { variant: "centered", businessName: "" }, [], hook);
+function noAnswerView(req, hidden, hook) {
+  return hidden ? visitorResponse(req, { variant: "centered", businessName: "" }, [], hook) : null;
+}
+async function noTokenAnswer(req, domain, platformUrl, fetchImpl, hidden, pathname, hook) {
+  const last = await getTokenless(domain, platformUrl, fetchImpl, hidden);
+  if (!last) return noAnswerView(req, hidden, hook);
+  if (!last.on) return offResponse(req, pathname);
+  return visitorResponse(req, last, [], hook);
+}
+function fallbackView(req, opts) {
+  let pathname;
+  try {
+    pathname = req.nextUrl.pathname;
+    if (isSiteGateSkipped(pathname)) return null;
+  } catch {
+    return null;
+  }
+  try {
+    try {
+      if (opts.extraSkip && opts.extraSkip(pathname)) return null;
+    } catch {
+    }
+    const last = (typeof opts.domain === "string" ? tokenless.get(opts.domain)?.answer : null) ?? null;
+    if (last && !last.on) return offResponse(req, pathname);
+    return visitorResponse(req, last ?? { variant: "centered", businessName: "" }, [], opts.rewriteRequestHeaders);
+  } catch {
+    return new Response("Service Unavailable", {
+      status: 503,
+      headers: { "content-type": "text/plain; charset=utf-8", "Retry-After": "3600", "Cache-Control": "no-store" }
+    });
+  }
 }
 // Annotate the CommonJS export names for ESM import in node:
 0 && (module.exports = {

@@ -1,4 +1,4 @@
-// Under-construction gate (`@upgradeshop/cart/site-gate`, v1.7.4; spec websites-o-p D5, council 2026-10-31).
+// Under-construction gate (`@upgradeshop/cart/site-gate`, since v1.7.4, `deployedHidden` v1.16.0; spec websites-o-p D5, council 2026-10-31).
 // Server-safe entry: NO 'use client', no React. Runs first in a site's middleware/proxy.
 //
 // siteGate(req, opts) -> Response | null.  null = "not gated, carry on" (mode off, skipped path, no answer known yet
