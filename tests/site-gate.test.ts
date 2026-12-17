@@ -888,7 +888,7 @@ describe('a site deployed hidden stays hidden until the dashboard has answered',
     const f = dashboard((h) => json(h.get('x-tus-site-pass') ? teamAns : OFF));
     const out: (number | null)[] = [];
     for (let i = 0; i < 20; i++) {
-      const r = await gate(req('/', { cookies: { '__Host-tus_site_pass': `eyJ${i}.sig${i}` } }), f, HID);
+      const r = await gate(req('/', { cookies: { '__Host-tus_site_pass': `eyJ${i}.sig${i}` } }), f);
       out.push(r ? r.status : null);
     }
     expect(out.filter((s) => s === null)).toHaveLength(15);
@@ -908,11 +908,37 @@ describe('a site deployed hidden stays hidden until the dashboard has answered',
     expect(await siteGate(req('/'), throwing({ deployedHidden: true }) as never)).toBeNull(); // known off decides
     expect(await siteGate(req('/api/x'), throwing({ deployedHidden: true }) as never)).toBeNull(); // the skip list comes first
     // a throwing extraSkip: not skipped on a hidden site, null on an open one
+    __resetSiteGateForTests(); // forget the "off" learned above
     const extraSkip = () => { throw new Error('boom'); };
     expect(await gate(req('/about'), f, { extraSkip })).toBeNull();
     expect((await gate(req('/about'), f, { extraSkip, ...HID }))!.status).toBe(503);
     // a request object that breaks inside: still never throws
     expect(await gate({} as NextRequest, f, HID)).toBeNull();
+  });
+
+  it('a hidden site whose coming-soon rewrite cannot be built answers a plain 503, never the site; a live one stays open', async () => {
+    const f = dashboard(down);
+    // `url` is read only when the rewrite is built
+    const broken = () => new Proxy(req('/about'), {
+      get(target, key) {
+        if (key === 'url') throw new Error('boom');
+        const v = Reflect.get(target, key, target);
+        return typeof v === 'function' ? v.bind(target) : v;
+      },
+    });
+    const res = (await gate(broken(), f, HID))!;
+    expect(res.status).toBe(503);
+    expect(res.headers.get('x-middleware-rewrite')).toBeNull();
+    expect(res.headers.get('Cache-Control')).toBe('no-store');
+    __resetSiteGateForTests();
+    expect(await gate(broken(), f)).toBeNull();
+  });
+
+  it('a token answer of known:false takes the tokenless answer: known on = coming soon, the cookie is kept', async () => {
+    const f = dashboard((h) => json(h.get('x-tus-site-pass') ? { on: false, known: false } : visitorAns()));
+    const res = (await gate(req('/', { cookies: C }), f))!;
+    expect(res.status).toBe(503);
+    expect(res.headers.get('set-cookie') ?? '').not.toContain('__Host-tus_site_pass');
   });
 
   it('a missing platformUrl or domain: null without the option; with it coming soon, or open when the last known answer was off', async () => {
@@ -923,6 +949,9 @@ describe('a site deployed hidden stays hidden until the dashboard has answered',
     expect(f).not.toHaveBeenCalled();
     await gate(req('/'), f); // learns "off" for the domain
     expect(await siteGate(req('/'), { domain: DOMAIN, platformUrl: '', deployedHidden: true, fetchImpl: f as never })).toBeNull();
+    // no domain: nothing can be known about the site
+    expect(await siteGate(req('/'), { domain: '', platformUrl: PLATFORM, fetchImpl: f as never })).toBeNull();
+    expect((await siteGate(req('/'), { domain: '', platformUrl: PLATFORM, deployedHidden: true, fetchImpl: f as never }))!.status).toBe(503);
   });
 
   it('deployedHidden: "true" (a string) is not true', async () => {

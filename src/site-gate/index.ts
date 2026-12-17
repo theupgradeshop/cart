@@ -272,7 +272,7 @@ function refresh(
       if (answer) {
         entry.answer = answer; // only a 2xx with a valid body writes the cache
         entry.okAt = now;
-        if (!entry.lastOk && logFailures) console.info(`[site-gate] dashboard reachable again for ${domain}`);
+        if (!entry.lastOk && logFailures) console.info(`[site-gate] the dashboard answers again for ${domain}`);
         entry.lastOk = true;
       } else {
         if (logFailures && (entry.lastOk || now - entry.lastFailureLogAt >= FAILURE_LOG_INTERVAL_MS)) {
@@ -280,7 +280,7 @@ function refresh(
           console.error(
             (result === UNKNOWN
               ? `[site-gate] the dashboard answered, but no account has the address ${domain} - `
-              : `[site-gate] dashboard unreachable for ${domain} - `) +
+              : `[site-gate] no usable answer from the dashboard for ${domain} - `) +
               (entry.answer
                 ? 'serving the last-known answer'
                 : hidden
@@ -549,7 +549,8 @@ function noAnswerView(req: NextRequest, hidden: boolean, hook?: SiteGateOptions[
  * A token-bearing request got no answer of its own (down, slow, 429, malformed, unknown address, over the cap). It takes
  * the TOKENLESS answer for the domain instead (fetched through getTokenless when not known yet): known on = visitor
  * view, known off = open, still none = noAnswerView. The cookie is kept. Time: the token call and then this tokenless
- * call may each wait up to the 1 s timeout, so 2 s is the worst case, and only once per 5 s backoff window.
+ * call may each wait up to the 1 s timeout, so 2 s is the worst case. Each of the two waits at most once per 5 s backoff
+ * window: the tokenless one per domain (shared by every request), the token one per token.
  */
 async function noTokenAnswer(
   req: NextRequest,
@@ -569,12 +570,18 @@ async function noTokenAnswer(
 /**
  * Hidden site only, when the gate cannot run (an error, a missing domain or platformUrl): the skip list and `extraSkip`
  * still come first (a throwing `extraSkip` counts as "not skipped"), then the last known tokenless answer decides when
- * there is one (off = open), else coming soon. Never throws; null if even this fails.
+ * there is one (off = open), else coming soon. Never throws: when even the rewrite cannot be built, a plain 503 (a hidden
+ * site is never opened by a fault); null only when the request has no readable path.
  */
 function fallbackView(req: NextRequest, opts: SiteGateOptions): Response | null {
+  let pathname: string;
   try {
-    const pathname = req.nextUrl.pathname;
+    pathname = req.nextUrl.pathname;
     if (isSiteGateSkipped(pathname)) return null;
+  } catch {
+    return null;
+  }
+  try {
     try {
       if (opts.extraSkip && opts.extraSkip(pathname)) return null;
     } catch {
@@ -584,6 +591,9 @@ function fallbackView(req: NextRequest, opts: SiteGateOptions): Response | null 
     if (last && !last.on) return offResponse(req, pathname);
     return visitorResponse(req, last ?? { variant: 'centered', businessName: '' }, [], opts.rewriteRequestHeaders);
   } catch {
-    return null;
+    return new Response('Service Unavailable', {
+      status: 503,
+      headers: { 'content-type': 'text/plain; charset=utf-8', 'Retry-After': '3600', 'Cache-Control': 'no-store' },
+    });
   }
 }

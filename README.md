@@ -798,8 +798,8 @@ its own (outage, 429, unknown address, over the per-process cap) first takes the
 same 5 s clock and shared in-flight call when not known yet): known on = visitor view, known off = open, still none = the rule above.
 So junk tokens over the cap never open a hidden site whose mode the dashboard can still tell, and a live site never shows coming soon
 because of an outage. The token cookies are kept. Worst case 2 s (the token call and the tokenless call may each wait the 1 s
-timeout), once per 5 s backoff window. Errors inside and a missing `domain` / `platformUrl` give open on a site not deployed hidden;
-on a hidden one they count as no answer (the last known answer decides, else coming soon). The skip list and `extraSkip` always come
+timeout); each waits at most once per 5 s backoff window, the tokenless one per domain, the token one per token. Errors inside and a missing `domain` / `platformUrl` give open on a site not deployed hidden;
+on a hidden one they count as no answer (the last known answer decides, else coming soon; a plain 503 when even that page cannot be built). The skip list and `extraSkip` always come
 first (a thank-you page stays reachable; a throwing `extraSkip` on a hidden site counts as "not skipped"). A direct request of
 `/site-coming-soon` keeps its rule: plain 404 when the site is open, the visitor rewrite when coming soon is shown. The failure
 log line says which: "serving the last-known answer", "no answer known yet, the site is served OPEN", "no answer known yet, the
