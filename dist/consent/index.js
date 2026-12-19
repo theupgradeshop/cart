@@ -371,6 +371,22 @@ function shieldCapabilityReferrer() {
 function shieldedReferrer() {
   return window.__tusConsentReferrerShielded === true ? document.referrer || "" : "";
 }
+var DASHBOARD_HOSTS = ["app.upgradeshop.ai", "app.staging.upgradeshop.ai"];
+function expireSharedGaCookie(gaId) {
+  try {
+    const host = window.location.hostname.toLowerCase();
+    if (!host.endsWith(".upgradeshop.ai") || DASHBOARD_HOSTS.includes(host)) return false;
+    const m = /^G-([A-Za-z0-9]+)$/i.exec(gaId);
+    if (!m) return false;
+    const name = `_ga_${m[1]}`;
+    const expire = "expires=Thu, 01 Jan 1970 00:00:00 GMT; max-age=0; path=/";
+    document.cookie = `${name}=; ${expire}; domain=upgradeshop.ai`;
+    document.cookie = `${name}=; ${expire}; domain=.upgradeshop.ai`;
+    return true;
+  } catch {
+    return false;
+  }
+}
 function loadMetaPixel(pixelId) {
   if (!pixelId || !PIXEL_ID.test(pixelId) || onCapabilityPage()) return false;
   const w = window;
@@ -415,13 +431,19 @@ function loadGoogleAnalytics(gaId) {
   w.gtag = w.gtag || function gtag(...args) {
     w.dataLayer.push(arguments.length ? arguments : args);
   };
+  expireSharedGaCookie(gaId);
   const s = document.createElement("script");
   s.async = true;
   s.src = `https://www.googletagmanager.com/gtag/js?id=${encodeURIComponent(gaId)}`;
   (document.head || document.documentElement).appendChild(s);
   w.gtag("js", /* @__PURE__ */ new Date());
   const referrer = shieldedReferrer();
-  w.gtag("config", gaId, referrer ? { send_page_view: false, page_referrer: referrer } : { send_page_view: false });
+  const onPlatformHost = window.location.hostname.toLowerCase().endsWith(".upgradeshop.ai");
+  w.gtag("config", gaId, {
+    send_page_view: false,
+    ...onPlatformHost ? { cookie_domain: window.location.hostname } : {},
+    ...referrer ? { page_referrer: referrer } : {}
+  });
   markLoaded();
   sendGaPageView();
   return true;
