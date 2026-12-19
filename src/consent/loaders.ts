@@ -1,6 +1,6 @@
 // Tool loaders, called only when the tool's category is allowed. Plain browser code, idempotent per page.
 
-import { cookieDomainCandidates, type ConsentCategory } from './logic';
+import type { ConsentCategory } from './logic';
 
 /** A Meta Pixel id is all digits; anything else is never put into the inline snippet. */
 const PIXEL_ID = /^\d{1,20}$/;
@@ -134,28 +134,6 @@ function shieldedReferrer(): string {
   return (window as Win).__tusConsentReferrerShielded === true ? document.referrer || '' : '';
 }
 
-/**
- * Meta documents no cookie-domain option: fbevents.js writes `_fbp` on the highest domain that accepts a cookie (`.upgradeshop.ai` on a
- * platform subdomain), and only when no `_fbp` exists. So, when none exists, we write it first, host-only, in Meta's documented format
- * `fb.<subdomainIndex>.<creationTimeMs>.<random>` (subdomainIndex = dot-separated labels of the host minus 1). Call it only once
- * marketing consent is granted. Skipped on an IP address or a single-label host (localhost). Returns true when it wrote the cookie.
- */
-export function seedHostOnlyFbp(): boolean {
-  try {
-    if (typeof document === 'undefined') return false;
-    const host = window.location.hostname;
-    if (cookieDomainCandidates(host).length === 0) return false;
-    if (/(?:^|;\s*)_fbp=/.test(document.cookie)) return false;
-    const index = host.split('.').filter(Boolean).length - 1;
-    const random = String(Math.floor(Math.random() * 9e9) + 1e9);
-    const secure = window.location.protocol === 'https:' ? '; Secure' : '';
-    document.cookie = `_fbp=fb.${index}.${Date.now()}.${random}; path=/; max-age=7776000; SameSite=Lax${secure}`;
-    return true;
-  } catch {
-    return false; // never break loading
-  }
-}
-
 /** Dashboard hosts: their cookies are never touched. */
 const DASHBOARD_HOSTS = ['app.upgradeshop.ai', 'app.staging.upgradeshop.ai'];
 
@@ -201,7 +179,6 @@ export function loadMetaPixel(pixelId: string | null | undefined): boolean {
   n.loaded = true;
   n.version = '2.0';
   n.queue = [];
-  seedHostOnlyFbp(); // before fbevents.js, which would otherwise put _fbp on the shared parent domain
   const s = document.createElement('script');
   s.async = true;
   s.src = 'https://connect.facebook.net/en_US/fbevents.js';

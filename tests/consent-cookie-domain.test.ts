@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { loadGoogleAnalytics, loadMetaPixel, seedHostOnlyFbp, expireSharedGaCookie } from '../src/consent/loaders';
+import { loadGoogleAnalytics, loadMetaPixel, expireSharedGaCookie } from '../src/consent/loaders';
 
 type Win = Window & Record<string, unknown>;
 
@@ -65,67 +65,12 @@ describe('gtag cookie_domain', () => {
   });
 });
 
-describe('_fbp seeding', () => {
-  it('writes a host-only cookie with the subdomain index of the host and Meta format', () => {
+describe('Meta pixel cookies', () => {
+  it('loadMetaPixel writes no cookie at all, on a platform host', () => {
     installCookieSpy();
     setHost('shop.upgradeshop.ai');
-    const before = Date.now();
-    expect(seedHostOnlyFbp()).toBe(true);
-    expect(writes).toHaveLength(1);
-    const m = /^_fbp=fb\.(\d+)\.(\d+)\.(\d{10}); path=\/; max-age=7776000; SameSite=Lax; Secure$/.exec(writes[0]);
-    expect(m).not.toBeNull();
-    expect(m?.[1]).toBe('2');
-    expect(Number(m?.[2])).toBeGreaterThanOrEqual(before);
-    expect(writes[0]).not.toMatch(/domain=/i);
-  });
-
-  it('index follows the label count and Secure is left out on http', () => {
-    installCookieSpy();
-    setHost('example.com', 'http:');
-    expect(seedHostOnlyFbp()).toBe(true);
-    expect(writes[0]).toMatch(/^_fbp=fb\.1\.\d+\.\d{10}; path=\/; max-age=7776000; SameSite=Lax$/);
-  });
-
-  it('does not overwrite an existing _fbp', () => {
-    installCookieSpy('a=1; _fbp=fb.1.111.2222222222');
-    setHost('shop.upgradeshop.ai');
-    expect(seedHostOnlyFbp()).toBe(false);
+    expect(loadMetaPixel('123456789')).toBe(true);
     expect(writes).toHaveLength(0);
-  });
-
-  it('does not seed on an IP address, an IPv6 host or localhost', () => {
-    for (const host of ['192.168.1.5', '[::1]', 'localhost']) {
-      installCookieSpy();
-      setHost(host);
-      expect(seedHostOnlyFbp(), host).toBe(false);
-      expect(writes, host).toHaveLength(0);
-    }
-  });
-
-  it('the pixel loader seeds it before the fbevents.js script is appended', () => {
-    installCookieSpy();
-    setHost('shop.upgradeshop.ai');
-    const order: string[] = [];
-    const origAppend = document.head.appendChild.bind(document.head);
-    document.head.appendChild = ((node: Node) => {
-      order.push('script');
-      return origAppend(node);
-    }) as typeof document.head.appendChild;
-    Object.defineProperty(document, 'cookie', {
-      configurable: true,
-      get: () => jar,
-      set: (v: string) => {
-        writes.push(v);
-        order.push('cookie');
-      },
-    });
-    try {
-      expect(loadMetaPixel('123456789')).toBe(true);
-    } finally {
-      document.head.appendChild = origAppend;
-    }
-    expect(order.slice(0, 2)).toEqual(['cookie', 'script']);
-    expect(writes[0]).toMatch(/^_fbp=fb\.2\./);
   });
 });
 
@@ -150,13 +95,6 @@ describe('own _ga_<id> cleanup on *.upgradeshop.ai', () => {
       expect(w.startsWith('_ga_ABC123=')).toBe(true);
       expect(w).not.toMatch(/^(_ga|_gid|_fbp|_fbc|_ga_OTHER99)=/);
     }
-  });
-
-  it('the pixel loader expires no cookie at all on a platform host when _fbp exists', () => {
-    installCookieSpy('_fbp=fb.1.1.1');
-    setHost('shop.upgradeshop.ai');
-    expect(loadMetaPixel('123456789')).toBe(true);
-    expect(writes).toHaveLength(0);
   });
 
   it('does nothing on another domain', () => {
