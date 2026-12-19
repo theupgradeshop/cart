@@ -55,13 +55,22 @@ afterEach(() => {
 });
 
 describe('gtag cookie_domain', () => {
-  it('config carries cookie_domain = hostname', () => {
+  const configCall = () => dl().find((a) => a[0] === 'config') as unknown[];
+
+  it('on a *.upgradeshop.ai host the config carries cookie_domain = hostname', () => {
     installCookieSpy();
     setHost('shop.upgradeshop.ai');
     expect(loadGoogleAnalytics('G-ABC123')).toBe(true);
-    const cfg = dl().find((a) => a[0] === 'config') as unknown[];
-    expect(cfg[1]).toBe('G-ABC123');
-    expect(cfg[2]).toMatchObject({ send_page_view: false, cookie_domain: 'shop.upgradeshop.ai' });
+    expect(configCall()[1]).toBe('G-ABC123');
+    expect(configCall()[2]).toEqual({ send_page_view: false, cookie_domain: 'shop.upgradeshop.ai' });
+  });
+
+  it('on any other host the config has no cookie_domain key', () => {
+    installCookieSpy();
+    setHost('www.example.com');
+    expect(loadGoogleAnalytics('G-ABC123')).toBe(true);
+    expect(configCall()[2]).not.toHaveProperty('cookie_domain');
+    expect(configCall()[2]).toEqual({ send_page_view: false });
   });
 });
 

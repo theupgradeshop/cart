@@ -221,15 +221,15 @@ export function loadGoogleAnalytics(gaId: string | null | undefined): boolean {
   w.gtag('js', new Date());
   // page views are sent by us, only off capability pages (gtag's own history page views would send the address)
   const referrer = shieldedReferrer();
-  // cookie_domain = this host: without it gtag writes _ga cookies on the highest parent domain (.upgradeshop.ai on a platform site)
-  const cookieDomain = window.location.hostname;
-  w.gtag(
-    'config',
-    gaId,
-    referrer
-      ? { send_page_view: false, cookie_domain: cookieDomain, page_referrer: referrer }
-      : { send_page_view: false, cookie_domain: cookieDomain },
-  );
+  // On a platform host (*.upgradeshop.ai) gtag would put _ga on the shared `.upgradeshop.ai`, which every request to the dashboard then
+  // carries, so cookie_domain is this host there. Elsewhere it stays unset (gtag's 'auto'), so a custom domain keeps _ga on its apex
+  // and www, the apex and checkout subdomains share one visitor.
+  const onPlatformHost = window.location.hostname.toLowerCase().endsWith('.upgradeshop.ai');
+  w.gtag('config', gaId, {
+    send_page_view: false,
+    ...(onPlatformHost ? { cookie_domain: window.location.hostname } : {}),
+    ...(referrer ? { page_referrer: referrer } : {}),
+  });
   markLoaded();
   sendGaPageView();
   return true;

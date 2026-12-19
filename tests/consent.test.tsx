@@ -839,7 +839,7 @@ describe('route changes after load', () => {
     geo('IL');
     await mount();
     const cfgCall = ((window as any).dataLayer as any[]).map((a) => Array.from(a)).find((a) => a[0] === 'config');
-    expect(cfgCall[2]).toEqual({ send_page_view: false, cookie_domain: window.location.hostname });
+    expect(cfgCall[2]).toEqual({ send_page_view: false });
     expect(pageViews()).toHaveLength(1);
     act(() => window.history.pushState({}, '', '/contact'));
     expect(pageViews()).toHaveLength(2);
@@ -1203,7 +1203,7 @@ describe('referrer from a capability address', () => {
     window.history.replaceState({}, '', '/about');
     expect(loadGoogleAnalytics('G-ABC123')).toBe(true);
     expect(document.referrer).toBe(o + '/');
-    expect(dl().find((a) => a[0] === 'config')[2]).toEqual({ send_page_view: false, cookie_domain: window.location.hostname, page_referrer: o + '/' });
+    expect(dl().find((a) => a[0] === 'config')[2]).toEqual({ send_page_view: false, page_referrer: o + '/' });
     expect(dl().find((a) => a[0] === 'event' && a[1] === 'page_view')[2].page_referrer).toBe(o + '/');
     expect(JSON.stringify(dl())).not.toContain('token=abc');
   });
@@ -1213,7 +1213,7 @@ describe('referrer from a capability address', () => {
     window.history.replaceState({}, '', '/about');
     expect(loadGoogleAnalytics('G-ABC123')).toBe(true);
     expect(document.referrer).toBe('https://www.google.com/search?q=x');
-    expect(dl().find((a) => a[0] === 'config')[2]).toEqual({ send_page_view: false, cookie_domain: window.location.hostname });
+    expect(dl().find((a) => a[0] === 'config')[2]).toEqual({ send_page_view: false });
     expect('page_referrer' in dl().find((a) => a[0] === 'event' && a[1] === 'page_view')[2]).toBe(false);
   });
 
@@ -1233,7 +1233,7 @@ describe('referrer from a capability address', () => {
   it('no referrer: GA config keeps its old shape', () => {
     window.history.replaceState({}, '', '/about');
     loadGoogleAnalytics('G-ABC123');
-    expect(dl().find((a) => a[0] === 'config')[2]).toEqual({ send_page_view: false, cookie_domain: window.location.hostname });
+    expect(dl().find((a) => a[0] === 'config')[2]).toEqual({ send_page_view: false });
   });
 
   it('injectConsentScripts shields a capability referrer before any site script runs', () => {
@@ -1261,7 +1261,7 @@ describe('referrer from a capability address', () => {
       window.history.replaceState({}, '', '/thank-you?orderId=x');
       expect(loadGoogleAnalytics('G-ABC123')).toBe(true);
       expect(document.referrer).toBe(o + '/');
-      expect(dl().find((a) => a[0] === 'config')[2]).toEqual({ send_page_view: false, cookie_domain: window.location.hostname, page_referrer: o + '/' });
+      expect(dl().find((a) => a[0] === 'config')[2]).toEqual({ send_page_view: false, page_referrer: o + '/' });
       expect(JSON.stringify(dl())).not.toContain('p=tok');
       delete (window as any).__tusConsentGa;
       delete (window as any).dataLayer;
