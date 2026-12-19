@@ -1,6 +1,6 @@
 // Tool loaders, called only when the tool's category is allowed. Plain browser code, idempotent per page.
 
-import type { ConsentCategory } from './logic';
+import { cookieDomainCandidates, type ConsentCategory } from './logic';
 
 /** A Meta Pixel id is all digits; anything else is never put into the inline snippet. */
 const PIXEL_ID = /^\d{1,20}$/;
@@ -134,6 +134,53 @@ function shieldedReferrer(): string {
   return (window as Win).__tusConsentReferrerShielded === true ? document.referrer || '' : '';
 }
 
+/**
+ * Meta documents no cookie-domain option: fbevents.js writes `_fbp` on the highest domain that accepts a cookie (`.upgradeshop.ai` on a
+ * platform subdomain), and only when no `_fbp` exists. So, when none exists, we write it first, host-only, in Meta's documented format
+ * `fb.<subdomainIndex>.<creationTimeMs>.<random>` (subdomainIndex = dot-separated labels of the host minus 1). Call it only once
+ * marketing consent is granted. Skipped on an IP address or a single-label host (localhost). Returns true when it wrote the cookie.
+ */
+export function seedHostOnlyFbp(): boolean {
+  try {
+    if (typeof document === 'undefined') return false;
+    const host = window.location.hostname;
+    if (cookieDomainCandidates(host).length === 0) return false;
+    if (/(?:^|;\s*)_fbp=/.test(document.cookie)) return false;
+    const index = host.split('.').filter(Boolean).length - 1;
+    const random = String(Math.floor(Math.random() * 9e9) + 1e9);
+    const secure = window.location.protocol === 'https:' ? '; Secure' : '';
+    document.cookie = `_fbp=fb.${index}.${Date.now()}.${random}; path=/; max-age=7776000; SameSite=Lax${secure}`;
+    return true;
+  } catch {
+    return false; // never break loading
+  }
+}
+
+/** Dashboard hosts: their cookies are never touched. */
+const DASHBOARD_HOSTS = ['app.upgradeshop.ai', 'app.staging.upgradeshop.ai'];
+
+/**
+ * One-time cleanup for sites served at a `*.upgradeshop.ai` host: an earlier version let gtag put this measurement id's `_ga_<id>` cookie
+ * on `.upgradeshop.ai`, where it rode along on every request to the dashboard. Expires only that cookie, at `upgradeshop.ai` and
+ * `.upgradeshop.ai` (a host-only cookie is never touched by a parent-domain expiry), before gtag.js loads. Never `_ga`, `_gid`, `_fbp`
+ * or `_fbc` (other sites share them), never on the dashboard hosts. Returns true when it expired something.
+ */
+export function expireSharedGaCookie(gaId: string): boolean {
+  try {
+    const host = window.location.hostname.toLowerCase();
+    if (!host.endsWith('.upgradeshop.ai') || DASHBOARD_HOSTS.includes(host)) return false;
+    const m = /^G-([A-Za-z0-9]+)$/i.exec(gaId);
+    if (!m) return false;
+    const name = `_ga_${m[1]}`;
+    const expire = 'expires=Thu, 01 Jan 1970 00:00:00 GMT; max-age=0; path=/';
+    document.cookie = `${name}=; ${expire}; domain=upgradeshop.ai`;
+    document.cookie = `${name}=; ${expire}; domain=.upgradeshop.ai`;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** Meta Pixel: `autoConfig` off BEFORE init (no click hrefs / page metadata sent), then PageView. Returns true if started. */
 export function loadMetaPixel(pixelId: string | null | undefined): boolean {
   if (!pixelId || !PIXEL_ID.test(pixelId) || onCapabilityPage()) return false;
@@ -154,6 +201,7 @@ export function loadMetaPixel(pixelId: string | null | undefined): boolean {
   n.loaded = true;
   n.version = '2.0';
   n.queue = [];
+  seedHostOnlyFbp(); // before fbevents.js, which would otherwise put _fbp on the shared parent domain
   const s = document.createElement('script');
   s.async = true;
   s.src = 'https://connect.facebook.net/en_US/fbevents.js';
@@ -188,6 +236,7 @@ export function loadGoogleAnalytics(gaId: string | null | undefined): boolean {
       // gtag.js reads the `arguments` object, not an array
       (w.dataLayer as unknown[]).push(arguments.length ? arguments : args);
     };
+  expireSharedGaCookie(gaId); // before gtag.js, so it creates a fresh host cookie
   const s = document.createElement('script');
   s.async = true;
   s.src = `https://www.googletagmanager.com/gtag/js?id=${encodeURIComponent(gaId)}`;
@@ -195,7 +244,15 @@ export function loadGoogleAnalytics(gaId: string | null | undefined): boolean {
   w.gtag('js', new Date());
   // page views are sent by us, only off capability pages (gtag's own history page views would send the address)
   const referrer = shieldedReferrer();
-  w.gtag('config', gaId, referrer ? { send_page_view: false, page_referrer: referrer } : { send_page_view: false });
+  // cookie_domain = this host: without it gtag writes _ga cookies on the highest parent domain (.upgradeshop.ai on a platform site)
+  const cookieDomain = window.location.hostname;
+  w.gtag(
+    'config',
+    gaId,
+    referrer
+      ? { send_page_view: false, cookie_domain: cookieDomain, page_referrer: referrer }
+      : { send_page_view: false, cookie_domain: cookieDomain },
+  );
   markLoaded();
   sendGaPageView();
   return true;
